@@ -228,19 +228,10 @@ class MockElement {
     this._textContent = val == null ? "" : String(val);
   }
 
-  get innerHTML() {
-    return "";
-  }
   set innerHTML(val) {
     const str = val == null ? "" : String(val);
     innerHtmlWrites.push({ id: this.id, tagName: this.tagName, value: str });
-    if (str !== "") {
-      throw new Error(`Dynamic innerHTML write forbidden on <${this.tagName}#${this.id}>: ${str.slice(0, 80)}`);
-    }
-    for (const child of this.children) {
-      child.parentNode = null;
-    }
-    this.children = [];
+    throw new Error(`innerHTML write forbidden on <${this.tagName}#${this.id}>`);
   }
 
   setAttribute(name, value) {
@@ -309,6 +300,12 @@ class MockElement {
       child.parentNode = null;
     }
     return child;
+  }
+
+  replaceChildren(...children) {
+    for (const child of [...this.children]) this.removeChild(child);
+    this._textContent = "";
+    for (const child of children) this.appendChild(child);
   }
 
   remove() {
@@ -582,6 +579,7 @@ class TestUiSecurity(unittest.TestCase):
 
     def test_static_security_accessibility_and_redesign_invariants(self):
         # Zero inline onclick= or inline on*= event attributes in HTML/JS
+        self.assertNotIn("innerHTML", self.app_source)
         self.assertNotIn("onclick=", self.app_source)
         self.assertNotIn("onclick=", self.html_source)
         for el in self.html_elements:
@@ -602,6 +600,7 @@ class TestUiSecurity(unittest.TestCase):
         self.assertNotIn(".ambient-glow", self.css_source)
         self.assertNotIn("@keyframes spin", self.css_source)
         self.assertNotIn("pulse-dot", self.css_source)
+        self.assertNotRegex(self.css_source, r"blur\(\s*120px\s*\)|\binfinite\b")
         self.assertIn("@media (prefers-reduced-motion: reduce)", self.css_source)
 
         # Both modals must expose accessible dialog semantics
@@ -680,6 +679,259 @@ class TestUiSecurity(unittest.TestCase):
                 msg=".modal-glass-card must enable vertical scrolling when viewport is short",
             )
 
+    def test_telemetry_uses_tabular_numbers(self):
+        rules = re.findall(r"([^{}]+)\{([^{}]+)\}", self.css_source)
+        selectors = {
+            selector.strip()
+            for group, body in rules
+            if re.search(r"\bfont-variant-numeric\s*:\s*tabular-nums\s*;", body)
+            for selector in group.split(",")
+        }
+        self.assertTrue(
+            {
+                ".metric-number",
+                ".threads-number",
+                "#active-tasks-label",
+                ".counter-badge",
+                ".item-meta",
+                ".segment-band-header",
+                ".row-limit-select",
+                ".row-ranges-details",
+            }.issubset(selectors)
+        )
+
+    def test_queue_filters_preserve_rows_and_show_filtered_empty_state(self):
+        self._run_node_test(r"""
+const assert = require("node:assert/strict");
+const list = mockDocument.getElementById("downloads-list");
+const empty = mockDocument.getElementById("queue-filter-empty");
+const group = mockDocument.querySelector(".queue-filters");
+const chips = group.querySelectorAll("button");
+const filters = Object.fromEntries(chips.map((chip) => [chip.dataset.filter, chip]));
+const quickCard = list.querySelector(".quick-empty-card");
+assert.equal(group.getAttribute("role"), "group");
+assert.equal(empty.getAttribute("role"), "status");
+assert.ok(empty.textContent);
+assert.equal(filters.all.getAttribute("aria-pressed"), "true");
+assert.equal(quickCard.hidden, false);
+
+filters.active.click();
+assert.equal(quickCard.hidden, true);
+assert.equal(empty.hidden, false);
+filters.all.click();
+assert.equal(quickCard.hidden, false);
+assert.equal(empty.hidden, true);
+assert.equal(list.querySelector(".quick-empty-card"), quickCard);
+
+const tasks = ["initializing", "downloading", "paused", "completed", "error"].map(
+  (status) => ({ id: status, status, filename: status })
+);
+sendWs({ type: "init", downloads: tasks });
+const originalCards = [...list.children];
+const paused = originalCards[2];
+paused.querySelector(".btn-details").click();
+const drawer = paused.querySelector(".row-details-drawer");
+const ranges = drawer.querySelector(".row-ranges-details");
+ranges.open = true;
+
+function assertFilter(name, expectedVisible) {
+  filters[name].click();
+  assert.deepEqual(chips.filter((chip) => chip.getAttribute("aria-pressed") === "true"), [filters[name]]);
+  assert.equal(list.children.length, originalCards.length);
+  list.children.forEach((card, index) => assert.equal(card, originalCards[index]));
+  assert.deepEqual(list.children.filter((card) => !card.hidden).map((card) => card.dataset.taskId),
+    expectedVisible);
+}
+
+assertFilter("active", ["initializing", "downloading", "paused"]);
+assertFilter("completed", ["completed"]);
+assertFilter("error", ["error"]);
+sendWs({ type: "task_updated", task: { ...tasks[4], status: "paused" } });
+assert.equal(originalCards[4].hidden, true);
+assert.equal(empty.hidden, false);
+sendWs({ type: "task_updated", task: tasks[4] });
+assert.equal(originalCards[4].hidden, false);
+assert.equal(empty.hidden, true);
+assertFilter("all", tasks.map((task) => task.id));
+assert.equal(empty.hidden, true);
+assert.equal(drawer.hidden, false);
+assert.equal(ranges.open, true);
+assert.equal(fetchCalls.length, 0);
+assert.deepEqual(consoleErrors, []);
+process.stdout.write("{}");
+""")
+
+    def test_clear_completed_preserves_files_and_retries_failed_removals(self):
+        self._run_node_test(r"""
+const assert = require("node:assert/strict");
+const button = mockDocument.getElementById("btn-clear-completed");
+const empty = mockDocument.getElementById("queue-filter-empty");
+const list = mockDocument.getElementById("downloads-list");
+const toasts = mockDocument.getElementById("toast-container");
+const active = ["downloading", "initializing", "paused", "error"].map(
+  (status) => ({ id: status, status })
+);
+const completed = [
+  { id: "hecho/uno?x", status: "completed" },
+  { id: "hecho dos", status: "completed" },
+];
+assert.equal(button.disabled, true);
+button.click();
+assert.equal(fetchCalls.length, 0);
+sendWs({ type: "init", downloads: [...active, ...completed] });
+mockDocument.querySelector('[data-filter="completed"]').click();
+assert.equal(button.disabled, false);
+
+fetchHandler = async (url) => {
+  if (url.includes("hecho%20dos")) throw new Error("network");
+  sendWs({ type: "task_removed", task_id: completed[0].id });
+  return { ok: true, json: async () => ({ success: true }) };
+};
+button.click();
+assert.equal(button.disabled, true);
+button.click();
+await flushMicrotasks();
+
+assert.deepEqual(fetchCalls.map(({ method, url }) => [method, url]), [
+  ["DELETE", "/api/downloads/hecho%2Funo%3Fx?delete_file=false"],
+  ["DELETE", "/api/downloads/hecho%20dos?delete_file=false"],
+]);
+assert.deepEqual(list.children.filter((card) => !card.hidden).map((card) => card.dataset.taskId),
+  [completed[1].id]);
+assert.equal(button.disabled, false);
+assert.match(toasts.querySelector(".toast-success").textContent, /1 descarga completada/);
+assert.match(toasts.querySelector(".toast-error").textContent, /1 descarga/);
+
+fetchHandler = async () => ({ ok: true, json: async () => ({ success: true }) });
+button.click();
+await flushMicrotasks();
+assert.equal(fetchCalls[2].url, "/api/downloads/hecho%20dos?delete_file=false");
+assert.equal(button.disabled, true);
+assert.equal(empty.hidden, false);
+assert.deepEqual(list.children.map((card) => card.dataset.taskId), active.map((task) => task.id));
+assert.deepEqual(consoleErrors, []);
+process.stdout.write("{}");
+""")
+
+    def test_global_paste_opens_modal_and_respects_editable_focus_and_open_modals(self):
+        self._run_node_test(r"""
+const assert = require("node:assert/strict");
+const modal = mockDocument.getElementById("modal-new-download");
+const input = mockDocument.getElementById("input-url");
+const submit = mockDocument.getElementById("btn-submit-download");
+const origin = mockDocument.getElementById("btn-open-modal");
+const url = "https://example.com/archivo.zip";
+
+function paste(text) {
+  let handled = false;
+  mockDocument.dispatchEvent("paste", {
+    clipboardData: { getData: (type) => {
+      assert.equal(type, "text");
+      return text;
+    }},
+    preventDefault: () => { handled = true; },
+  });
+  return handled;
+}
+
+origin.focus();
+assert.match(mockDocument.querySelector("kbd").textContent, /Ctrl\+V/);
+assert.equal(paste("texto plano"), false);
+assert.equal(modal.classList.contains("open"), false);
+for (const editable of [
+  mockDocument.getElementById("quick-url"),
+  mockDocument.createElement("textarea"),
+  mockDocument.createElement("select"),
+  Object.assign(mockDocument.createElement("div"), { isContentEditable: true }),
+]) {
+  editable.focus();
+  assert.equal(paste(url), false);
+  assert.equal(modal.classList.contains("open"), false);
+}
+
+origin.focus();
+assert.equal(paste(`  ${url} \n`), true);
+assert.equal(modal.classList.contains("open"), true);
+assert.equal(input.value, url);
+assert.equal(submit.type, "submit");
+assert.equal(mockDocument.activeElement, submit);
+assert.equal(fetchCalls.length, 0);
+assert.equal(paste("http://example.com/otro.zip"), false);
+assert.equal(input.value, url);
+
+mockDocument.getElementById("form-new-download").dispatchEvent("submit");
+await flushMicrotasks();
+assert.equal(fetchCalls[0].method, "POST");
+assert.equal(JSON.parse(fetchCalls[0].body).url, url);
+assert.equal(modal.classList.contains("open"), false);
+assert.equal(mockDocument.activeElement, origin);
+
+sendWs({ type: "init", downloads: [{ id: "delete", status: "completed" }] });
+mockDocument.querySelector(".download-item-card .btn-danger").click();
+assert.equal(mockDocument.getElementById("modal-delete-download").classList.contains("open"), true);
+assert.equal(paste(url), false);
+assert.equal(modal.classList.contains("open"), false);
+assert.deepEqual(consoleErrors, []);
+process.stdout.write("{}");
+""")
+
+    def test_drawer_segment_legend_and_copy_url(self):
+        self._run_node_test(r"""
+const assert = require("node:assert/strict");
+const task = {
+  id: "link",
+  status: "downloading",
+  url: "https://example.com/archivo.zip",
+  segments: [{ id: 0, total: 100, progress: 50, status: "downloading" }],
+};
+sendWs({ type: "init", downloads: [task] });
+const card = mockDocument.querySelector(".download-item-card");
+card.querySelector(".btn-details").click();
+const drawer = card.querySelector(".row-details-drawer");
+const band = drawer.querySelector(".segment-band");
+const legend = drawer.querySelector(".segment-legend");
+const copy = drawer.querySelector('[data-action="copy-url"]');
+const toasts = mockDocument.getElementById("toast-container");
+assert.equal(drawer.children[drawer.children.indexOf(band) + 1], legend);
+assert.equal(legend.hidden, false);
+assert.deepEqual(legend.children.map((item) => item.children[1].textContent),
+  ["Activo", "Completado", "Pausado", "Error"]);
+assert.deepEqual(legend.querySelectorAll(".segment-legend-swatch").map((swatch) => swatch.className),
+  ["active", "completed", "paused", "error"].map((status) => `segment-legend-swatch segment-band-cell ${status}`));
+assert.equal(copy.textContent, "Copiar enlace");
+
+const copied = [];
+sandbox.navigator.clipboard = { writeText: async (text) => copied.push(text) };
+const updatedUrl = "https://example.com/nuevo.zip?x=1&y=2";
+sendWs({ type: "task_updated", task: { ...task, url: updatedUrl } });
+copy.click();
+await flushMicrotasks();
+assert.deepEqual(copied, [updatedUrl]);
+assert.equal(toasts.querySelector(".toast-success").textContent, "Enlace copiado.");
+
+let selection;
+mockDocument.createRange = () => ({ selectNodeContents: (node) => { selection = node; } });
+sandbox.window.getSelection = () => ({ removeAllRanges() {}, addRange() {} });
+sandbox.navigator.clipboard.writeText = async () => { throw new Error("denied"); };
+copy.click();
+await flushMicrotasks();
+assert.equal(selection, drawer.querySelector(".row-drawer-url"));
+assert.match(toasts.querySelector(".toast-warning").textContent, /Ctrl\+C/);
+Object.defineProperty(selection, "textContent", {
+  get: () => updatedUrl,
+  set: () => assert.fail("Updating unchanged URL text would reset the clipboard fallback selection"),
+  configurable: true,
+});
+sendWs({ type: "task_progress", task: { ...task, url: updatedUrl, progress: 60 } });
+delete selection.textContent;
+
+sendWs({ type: "task_updated", task: { ...task, url: "", segments: [] } });
+assert.equal(copy.disabled, true);
+assert.equal(legend.hidden, true);
+assert.deepEqual(consoleErrors, []);
+process.stdout.write("{}");
+""")
+
     def test_dom_xss_invariance_safe_percent_status_and_id_encoding(self):
         test_js = r"""
 const maliciousTask = {
@@ -743,8 +995,9 @@ const malCard = cards[0];
 // Expand drawer on malicious task and trigger pause/limit/delete actions to inspect fetch URL encoding
 malCard.querySelector(".btn-details").click();
 const malDrawerUrl = malCard.querySelector(".row-drawer-url").textContent;
-const malSegCells = malCard.querySelectorAll(".segment-band-cell");
-const malSegFills = malCard.querySelectorAll(".segment-band-fill");
+const malBand = malCard.querySelector(".segment-band");
+const malSegCells = malBand.querySelectorAll(".segment-band-cell");
+const malSegFills = malBand.querySelectorAll(".segment-band-fill");
 
 // First icon button in .item-actions is pause/resume
 malCard.querySelector(".item-actions .btn-icon").click();
@@ -768,7 +1021,7 @@ const errBanner = cards[5].querySelector(".item-error-banner");
 
 process.stdout.write(JSON.stringify({
   consoleErrors,
-  nonEmptyInnerHtmlWrites: innerHtmlWrites.filter((w) => w.value !== ""),
+  innerHtmlWrites,
   createdImgCount: createdElements.filter((e) => e.tagName === "img").length,
   createdSvgNamespaces: createdElements.filter((e) => e.tagName === "svg").map((e) => e.namespaceURI),
   inlineEventAttrs: allNodes
@@ -798,7 +1051,7 @@ process.stdout.write(JSON.stringify({
 """
         data = self._run_node_test(test_js)
         self.assertEqual(data["consoleErrors"], [])
-        self.assertEqual(data["nonEmptyInnerHtmlWrites"], [])
+        self.assertEqual(data["innerHtmlWrites"], [])
         self.assertEqual(data["createdImgCount"], 0)
         self.assertTrue(all(ns == "http://www.w3.org/2000/svg" for ns in data["createdSvgNamespaces"]))
         self.assertEqual(data["inlineEventAttrs"], [])
@@ -943,8 +1196,9 @@ const initialExpandedAttr = detailsBtn.getAttribute("aria-expanded");
 detailsBtn.click();
 const expandedHidden = drawer.hidden === false;
 const expandedAttr = detailsBtn.getAttribute("aria-expanded");
-const segmentCellCount = drawer.querySelectorAll(".segment-band-cell").length;
-const segmentBandFills = drawer.querySelectorAll(".segment-band-fill").map((f) => f.style.width);
+const band = drawer.querySelector(".segment-band");
+const segmentCellCount = band.querySelectorAll(".segment-band-cell").length;
+const segmentBandFills = band.querySelectorAll(".segment-band-fill").map((f) => f.style.width);
 
 // Change live limit select -> POST /api/downloads/<id>/limit
 limitSelect.value = "5242880";

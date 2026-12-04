@@ -14,6 +14,13 @@ document.addEventListener("DOMContentLoaded", () => {
     "error",
   ]);
   const ALLOWED_TOAST_VARIANTS = new Set(["info", "success", "warning", "error"]);
+  const ACTIVE_QUEUE_STATUSES = new Set(["downloading", "initializing", "paused"]);
+  const SEGMENT_LEGEND = [
+    ["active", "Activo"],
+    ["completed", "Completado"],
+    ["paused", "Pausado"],
+    ["error", "Error"],
+  ];
 
   const THREAD_OPTIONS = [
     { value: "4", label: "4 Hilos (Ligero)" },
@@ -43,6 +50,8 @@ document.addEventListener("DOMContentLoaded", () => {
   let downloads = [];
   const rowMap = new Map();
   const expandedTaskIds = new Set();
+  let queueFilter = "all";
+  let clearingCompleted = false;
   let pendingDeleteTaskId = null;
   let quickFoldersList = [];
   let wsConnected = false;
@@ -67,6 +76,9 @@ document.addEventListener("DOMContentLoaded", () => {
   const btnOpenFolder = document.getElementById("btn-open-folder");
   const downloadsCountEl = document.getElementById("downloads-count");
   const downloadsListEl = document.getElementById("downloads-list");
+  const queueFilterButtons = document.querySelectorAll(".queue-filter");
+  const queueFilterEmptyEl = document.getElementById("queue-filter-empty");
+  const btnClearCompleted = document.getElementById("btn-clear-completed");
   const toastContainerEl = document.getElementById("toast-container");
 
   // Sparkline
@@ -79,6 +91,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const btnCloseModal = document.getElementById("btn-close-modal");
   const btnCancelModal = document.getElementById("btn-cancel-modal");
   const formNewDownload = document.getElementById("form-new-download");
+  const btnSubmitDownload = document.getElementById("btn-submit-download");
   const inputUrl = document.getElementById("input-url");
   const inputFilename = document.getElementById("input-filename");
   const inputDir = document.getElementById("input-dir");
@@ -196,7 +209,7 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function populateSelectOptions(selectEl, options) {
-    selectEl.innerHTML = "";
+    selectEl.replaceChildren();
     options.forEach((opt) => {
       const option = document.createElement("option");
       option.value = opt.value;
@@ -348,7 +361,7 @@ document.addEventListener("DOMContentLoaded", () => {
   function populateQuickFoldersSelect(selectEl, folders) {
     if (!selectEl) return;
     const previousValue = selectEl.value || "";
-    selectEl.innerHTML = "";
+    selectEl.replaceChildren();
 
     const placeholder = document.createElement("option");
     placeholder.value = "";
@@ -783,50 +796,42 @@ document.addEventListener("DOMContentLoaded", () => {
       task.supports_range ? "Paralelo Concurrente" : "Stream Lineal"
     }`;
 
-    if (segments.length === 0) {
-      setElementVisible(refs.segmentBand, false);
-      if (refs.segmentCells.length > 0) {
-        refs.segmentBand.innerHTML = "";
-        refs.segmentCells = [];
+    refs.segmentBand.hidden = segments.length === 0;
+    refs.segmentLegend.hidden = segments.length === 0;
+    if (refs.segmentCells.length !== segments.length) {
+      refs.segmentBand.replaceChildren();
+      refs.segmentCells = [];
+      for (let i = 0; i < segments.length; i += 1) {
+        const cell = document.createElement("div");
+        cell.className = "segment-band-cell";
+        const fill = document.createElement("div");
+        fill.className = "segment-band-fill";
+        cell.appendChild(fill);
+        refs.segmentBand.appendChild(cell);
+        refs.segmentCells.push({ cell, fill });
       }
-    } else {
-      setElementVisible(refs.segmentBand, true);
-      if (refs.segmentCells.length !== segments.length) {
-        refs.segmentBand.innerHTML = "";
-        refs.segmentCells = [];
-        for (let i = 0; i < segments.length; i += 1) {
-          const cell = document.createElement("div");
-          cell.className = "segment-band-cell";
-          const fill = document.createElement("div");
-          fill.className = "segment-band-fill";
-          cell.appendChild(fill);
-          refs.segmentBand.appendChild(cell);
-          refs.segmentCells.push({ cell, fill });
-        }
-      }
-
-      segments.forEach((seg, idx) => {
-        const { cell, fill } = refs.segmentCells[idx];
-        const segStatus = safeStatusClass(seg.status);
-        const segProgress = safePercent(seg.progress);
-        const segTotal = Math.max(1, Number(seg.total) || 1);
-        const statusSuffix = segStatus === "initializing" ? "" : ` ${segStatus}`;
-
-        cell.className = `segment-band-cell${statusSuffix}`;
-        cell.style.flexGrow = String(segTotal);
-        fill.style.width = `${segProgress}%`;
-
-        const segTitle = `Hilo #${Number(seg.id) + 1}: ${segProgress}% (${segStatus})`;
-        cell.title = segTitle;
-        cell.setAttribute("title", segTitle);
-        cell.setAttribute("aria-label", segTitle);
-      });
     }
+
+    segments.forEach((seg, idx) => {
+      const { cell, fill } = refs.segmentCells[idx];
+      const segStatus = safeStatusClass(seg.status);
+      const segProgress = safePercent(seg.progress);
+      const segTotal = Math.max(1, Number(seg.total) || 1);
+      const statusSuffix = segStatus === "initializing" ? "" : ` ${segStatus}`;
+
+      cell.className = `segment-band-cell${statusSuffix}`;
+      cell.style.flexGrow = String(segTotal);
+      fill.style.width = `${segProgress}%`;
+
+      const segTitle = `Hilo #${Number(seg.id) + 1}: ${segProgress}% (${segStatus})`;
+      cell.title = segTitle;
+      cell.setAttribute("aria-label", segTitle);
+    });
 
     // Lista colapsable de rangos de bytes
     refs.rangesSummary.textContent = `Rangos de bytes por hilo (${segments.length})`;
     if (refs.rangeItems.length !== segments.length) {
-      refs.rangesList.innerHTML = "";
+      refs.rangesList.replaceChildren();
       refs.rangeItems = [];
       for (let i = 0; i < segments.length; i += 1) {
         const item = document.createElement("div");
@@ -961,6 +966,15 @@ document.addEventListener("DOMContentLoaded", () => {
     const drawerUrl = document.createElement("span");
     drawerUrl.className = "row-drawer-url font-mono";
 
+    const drawerActions = document.createElement("div");
+    drawerActions.className = "row-drawer-actions";
+
+    const copyUrlBtn = document.createElement("button");
+    copyUrlBtn.type = "button";
+    copyUrlBtn.className = "btn-secondary row-copy-url";
+    copyUrlBtn.setAttribute("data-action", "copy-url");
+    copyUrlBtn.textContent = "Copiar enlace";
+
     const limitGroup = document.createElement("div");
     limitGroup.className = "row-limit-group";
     const limitLabel = document.createElement("label");
@@ -979,7 +993,9 @@ document.addEventListener("DOMContentLoaded", () => {
     limitGroup.appendChild(limitSelect);
 
     drawerToolbar.appendChild(drawerUrl);
-    drawerToolbar.appendChild(limitGroup);
+    drawerActions.appendChild(copyUrlBtn);
+    drawerActions.appendChild(limitGroup);
+    drawerToolbar.appendChild(drawerActions);
 
     const bandHeader = document.createElement("div");
     bandHeader.className = "segment-band-header";
@@ -996,6 +1012,24 @@ document.addEventListener("DOMContentLoaded", () => {
     segmentBand.setAttribute("role", "group");
     segmentBand.setAttribute("aria-label", "Progreso de segmentos paralelos");
 
+    const segmentLegend = document.createElement("ul");
+    segmentLegend.className = "segment-legend";
+    segmentLegend.setAttribute("aria-label", "Estados de los segmentos");
+    SEGMENT_LEGEND.forEach(([status, label]) => {
+      const item = document.createElement("li");
+      const swatch = document.createElement("span");
+      swatch.className = `segment-legend-swatch segment-band-cell ${status}`;
+      swatch.setAttribute("aria-hidden", "true");
+      const fill = document.createElement("span");
+      fill.className = "segment-band-fill";
+      swatch.appendChild(fill);
+      const text = document.createElement("span");
+      text.textContent = label;
+      item.appendChild(swatch);
+      item.appendChild(text);
+      segmentLegend.appendChild(item);
+    });
+
     const rangesDetails = document.createElement("details");
     rangesDetails.className = "row-ranges-details";
     const rangesSummary = document.createElement("summary");
@@ -1008,6 +1042,7 @@ document.addEventListener("DOMContentLoaded", () => {
     drawer.appendChild(drawerToolbar);
     drawer.appendChild(bandHeader);
     drawer.appendChild(segmentBand);
+    drawer.appendChild(segmentLegend);
     drawer.appendChild(rangesDetails);
 
     card.appendChild(summary);
@@ -1035,10 +1070,12 @@ document.addEventListener("DOMContentLoaded", () => {
       errorBanner,
       drawer,
       drawerUrl,
+      copyUrlBtn,
       limitSelect,
       customLimitOption: null,
       segmentMeta,
       segmentBand,
+      segmentLegend,
       segmentCells: [],
       rangesDetails,
       rangesSummary,
@@ -1068,6 +1105,26 @@ document.addEventListener("DOMContentLoaded", () => {
     deleteBtn.addEventListener("click", (e) => {
       e.stopPropagation();
       openDeleteModal(refs.taskId, refs.lastFilename);
+    });
+
+    copyUrlBtn.addEventListener("click", async () => {
+      const url = refs.lastTask.url;
+      if (typeof url !== "string" || !url) return;
+      try {
+        await navigator.clipboard.writeText(url);
+        showToast("Enlace copiado.", "success");
+      } catch (_) {
+        const selection = window.getSelection?.();
+        if (selection) {
+          const range = document.createRange();
+          range.selectNodeContents(drawerUrl);
+          selection.removeAllRanges();
+          selection.addRange(range);
+          showToast("Pulsa Ctrl+C para copiar el enlace seleccionado.", "warning");
+        } else {
+          showToast("Selecciona el enlace y pulsa Ctrl+C para copiarlo.", "warning");
+        }
+      }
     });
 
     limitSelect.addEventListener("change", async () => {
@@ -1140,8 +1197,7 @@ document.addEventListener("DOMContentLoaded", () => {
     refs.fillEl.style.width = `${taskProgress}%`;
 
     if (refs.lastPauseIsDownloading !== isDownloading) {
-      refs.pauseBtn.innerHTML = "";
-      refs.pauseBtn.appendChild(
+      refs.pauseBtn.replaceChildren(
         isDownloading
           ? createSvgIcon(14, 14, "currentColor", null, null, [
               ["rect", { x: 6, y: 4, width: 4, height: 16 }],
@@ -1175,7 +1231,9 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     setElementVisible(refs.drawer, isExpanded);
-    refs.drawerUrl.textContent = task.url || "";
+    const url = typeof task.url === "string" ? task.url : "";
+    if (refs.drawerUrl.textContent !== url) refs.drawerUrl.textContent = url;
+    refs.copyUrlBtn.disabled = !url;
 
     const taskLimit = Math.max(0, Number(task.speed_limit_bps) || 0);
     if (document.activeElement !== refs.limitSelect) {
@@ -1191,21 +1249,7 @@ document.addEventListener("DOMContentLoaded", () => {
   function syncDownloadsList() {
     if (!downloadsListEl) return;
 
-    if (downloads.length === 0) {
-      rowMap.clear();
-      if (!emptyStateCard) {
-        downloadsListEl.innerHTML = "";
-        emptyStateCard = createQuickEmptyCard();
-        downloadsListEl.appendChild(emptyStateCard);
-      }
-      return;
-    }
-
-    if (rowMap.size === 0) {
-      downloadsListEl.innerHTML = "";
-      emptyStateCard = null;
-      quickInlineRefs = null;
-    } else if (emptyStateCard) {
+    if (downloads.length > 0 && emptyStateCard) {
       removeNode(downloadsListEl, emptyStateCard);
       emptyStateCard = null;
       quickInlineRefs = null;
@@ -1230,14 +1274,104 @@ document.addEventListener("DOMContentLoaded", () => {
       }
       placeChildAt(downloadsListEl, refs.card, index);
     });
+
+    if (downloads.length === 0 && !emptyStateCard) {
+      emptyStateCard = createQuickEmptyCard();
+      downloadsListEl.appendChild(emptyStateCard);
+    }
   }
+
+  function syncQueueControls() {
+    let hasMatches = false;
+    let hasCompleted = false;
+    for (const { card, lastTask } of rowMap.values()) {
+      const status = lastTask.status;
+      const matchesFilter = queueFilter === "active"
+        ? ACTIVE_QUEUE_STATUSES.has(status)
+        : queueFilter === "all" || status === queueFilter;
+      const hidden = !matchesFilter;
+      if (card.hidden !== hidden) card.hidden = hidden;
+      hasMatches ||= matchesFilter;
+      hasCompleted ||= status === "completed";
+    }
+    if (emptyStateCard) emptyStateCard.hidden = queueFilter !== "all";
+    if (queueFilterEmptyEl) queueFilterEmptyEl.hidden = queueFilter === "all" || hasMatches;
+    if (btnClearCompleted) btnClearCompleted.disabled = clearingCompleted || !hasCompleted;
+  }
+
+  queueFilterButtons.forEach((button) => {
+    button.addEventListener("click", () => {
+      queueFilter = button.dataset.filter;
+      queueFilterButtons.forEach((chip) => {
+        chip.setAttribute("aria-pressed", String(chip === button));
+      });
+      syncQueueControls();
+    });
+  });
 
   function renderAll() {
     updateMetrics();
     syncDownloadsList();
+    syncQueueControls();
   }
 
   // --- 8. ACCIONES DE CONTROL ---
+  function deleteDownload(id, deleteFile = false) {
+    return apiRequest(
+      `/api/downloads/${encodeURIComponent(id)}?delete_file=${deleteFile}`,
+      { method: "DELETE" },
+      "No se pudo eliminar la descarga."
+    );
+  }
+
+  if (btnClearCompleted) {
+    btnClearCompleted.addEventListener("click", async () => {
+      if (clearingCompleted) return;
+      const completed = downloads.filter((task) => task.status === "completed");
+      if (completed.length === 0) return;
+      clearingCompleted = true;
+      syncQueueControls();
+
+      const removedIds = new Set();
+      try {
+        await Promise.all(completed.map(async ({ id }) => {
+          try {
+            const result = await deleteDownload(id);
+            if (result.ok) removedIds.add(id);
+          } catch (_) {
+            // Las descargas que fallen quedan en la cola para reintentar.
+          }
+        }));
+        const remaining = downloads.filter((task) => !removedIds.has(task.id));
+        if (remaining.length !== downloads.length) {
+          removedIds.forEach((id) => expandedTaskIds.delete(String(id)));
+          downloads = remaining;
+          renderAll();
+        }
+
+        const removed = removedIds.size;
+        const failed = completed.length - removed;
+        if (removed > 0) {
+          showToast(
+            removed === 1 ? "Se quitó 1 descarga completada de la cola." :
+              `Se quitaron ${removed} descargas completadas de la cola.`,
+            "success"
+          );
+        }
+        if (failed > 0) {
+          showToast(
+            failed === 1 ? "No se pudo quitar 1 descarga de la cola." :
+              `No se pudieron quitar ${failed} descargas de la cola.`,
+            "error"
+          );
+        }
+      } finally {
+        clearingCompleted = false;
+        syncQueueControls();
+      }
+    });
+  }
+
   async function togglePause(taskId, status) {
     const action = status === "downloading" ? "pause" : "resume";
     const fallbackError = `No se pudo ${action === "pause" ? "pausar" : "reanudar"} la descarga.`;
@@ -1337,13 +1471,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const deleteFile = Boolean(checkboxDeleteFileEl && checkboxDeleteFileEl.checked);
       btnConfirmDelete.disabled = true;
       try {
-        const result = await apiRequest(
-          `/api/downloads/${encodeURIComponent(taskId)}?delete_file=${
-            deleteFile ? "true" : "false"
-          }`,
-          { method: "DELETE" },
-          "No se pudo eliminar la descarga."
-        );
+        const result = await deleteDownload(taskId, deleteFile);
         if (!result.ok) {
           showToast(result.error, "error");
         } else {
@@ -1358,6 +1486,19 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   // --- 11. MODAL NUEVA DESCARGA ---
+  function openNewModal(pastedUrl = "") {
+    lastFocusedBeforeModal = document.activeElement || null;
+    modalNewDownload?.classList.add("open");
+    if (inputDir && !inputDir.value) {
+      inputDir.value = localStorage.getItem("aether-dir") || defaultDownloadDir;
+    }
+    if (pastedUrl && inputUrl) inputUrl.value = pastedUrl;
+    const focusTarget = pastedUrl && btnSubmitDownload && !btnSubmitDownload.disabled
+      ? btnSubmitDownload
+      : inputUrl;
+    focusTarget?.focus();
+  }
+
   function closeNewModal() {
     if (modalNewDownload) {
       modalNewDownload.classList.remove("open");
@@ -1367,22 +1508,15 @@ document.addEventListener("DOMContentLoaded", () => {
 
   if (btnOpenModal) {
     btnOpenModal.addEventListener("click", () => {
-      lastFocusedBeforeModal = document.activeElement || null;
-      if (modalNewDownload) {
-        modalNewDownload.classList.add("open");
-      }
-      if (inputUrl && typeof inputUrl.focus === "function") {
-        inputUrl.focus();
-      }
-      if (inputDir && !inputDir.value) {
-        inputDir.value = localStorage.getItem("aether-dir") || defaultDownloadDir;
-      }
+      openNewModal();
       if (navigator.clipboard && navigator.clipboard.readText && inputUrl) {
+        const originalValue = inputUrl.value;
         navigator.clipboard
           .readText()
           .then((text) => {
             const trimmed = text ? text.trim() : "";
-            if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+            if (document.activeElement === inputUrl && inputUrl.value === originalValue &&
+                /^https?:\/\//.test(trimmed)) {
               inputUrl.value = trimmed;
             }
           })
@@ -1390,6 +1524,19 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     });
   }
+
+  document.addEventListener("paste", (e) => {
+    const focused = document.activeElement;
+    if (e.defaultPrevented || focused?.isContentEditable ||
+        ["INPUT", "TEXTAREA", "SELECT"].includes(focused?.tagName?.toUpperCase()) ||
+        modalNewDownload?.classList.contains("open") ||
+        modalDeleteDownload?.classList.contains("open")) return;
+
+    const url = e.clipboardData?.getData("text").trim();
+    if (!url || !/^https?:\/\//.test(url) || !modalNewDownload || !inputUrl) return;
+    e.preventDefault();
+    openNewModal(url);
+  });
 
   if (btnCloseModal) btnCloseModal.addEventListener("click", closeNewModal);
   if (btnCancelModal) btnCancelModal.addEventListener("click", closeNewModal);
@@ -1405,17 +1552,13 @@ document.addEventListener("DOMContentLoaded", () => {
   if (formNewDownload) {
     formNewDownload.addEventListener("submit", async (e) => {
       e.preventDefault();
-      const submitBtn =
-        typeof formNewDownload.querySelector === "function"
-          ? formNewDownload.querySelector('button[type="submit"]')
-          : null;
       await submitDownloadRequest({
         url: inputUrl ? inputUrl.value : "",
         threads: selectThreads ? selectThreads.value : "8",
         speedLimit: selectSpeedLimit ? selectSpeedLimit.value : "0",
         filename: inputFilename ? inputFilename.value : "",
         customDir: inputDir ? inputDir.value : "",
-        submitBtn,
+        submitBtn: btnSubmitDownload,
         onSuccess: () => {
           closeNewModal();
           if (inputUrl) inputUrl.value = "";
@@ -1447,6 +1590,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Inicializar estado visual y WebSocket
   updateLiveStatus(false);
+  downloadsListEl?.querySelector(".empty-state")?.remove();
   syncDownloadsList();
+  syncQueueControls();
   connectWebSocket();
 });

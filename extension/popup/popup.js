@@ -4,15 +4,21 @@ document.addEventListener("DOMContentLoaded", () => {
   const statusSub = document.getElementById("status-sub");
   const toggleIntercept = document.getElementById("toggle-intercept");
   const selectThreads = document.getElementById("select-threads");
+  const selectMinFileSize = document.getElementById("select-min-file-size");
   const btnRefresh = document.getElementById("btn-refresh");
   const btnOpenDashboard = document.getElementById("btn-open-dashboard");
 
   let activePort = 8765;
 
   // Cargar preferencias
-  chrome.storage.local.get({ enabled: true, threads: 8, primaryPort: 8765 }, (cfg) => {
+  chrome.storage.local.get({ enabled: true, threads: 8, primaryPort: 8765, minFileSizeMB: 0 }, (cfg) => {
     toggleIntercept.checked = cfg.enabled;
     selectThreads.value = cfg.threads.toString();
+    const minFileSize = String(cfg.minFileSizeMB);
+    if (![...selectMinFileSize.options].some((option) => option.value === minFileSize)) {
+      selectMinFileSize.add(new Option(minFileSize + " MB", minFileSize));
+    }
+    selectMinFileSize.value = minFileSize;
     activePort = cfg.primaryPort;
     checkStatus();
   });
@@ -25,6 +31,10 @@ document.addEventListener("DOMContentLoaded", () => {
   // Guardar cambio en hilos
   selectThreads.addEventListener("change", () => {
     chrome.storage.local.set({ threads: parseInt(selectThreads.value, 10) });
+  });
+
+  selectMinFileSize.addEventListener("change", () => {
+    chrome.storage.local.set({ minFileSizeMB: Number(selectMinFileSize.value) });
   });
 
   // Refrescar estado del motor
@@ -41,7 +51,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function checkStatus() {
     chrome.runtime.sendMessage({ action: "CHECK_ENGINE_STATUS" }, (response) => {
-      if (response && response.online) {
+      const messageError = chrome.runtime.lastError;
+      if (!messageError && response?.online) {
         activePort = response.port;
         statusDot.className = "status-dot online";
         statusLabel.textContent = "Motor Acelerador Activo";
@@ -49,7 +60,7 @@ document.addEventListener("DOMContentLoaded", () => {
       } else {
         statusDot.className = "status-dot offline";
         statusLabel.textContent = "Motor Fuera de Línea";
-        statusSub.textContent = "Inicia Aether con ./aether";
+        statusSub.textContent = messageError ? "Vuelve a comprobar la conexión" : "Inicia Aether con ./aether";
       }
     });
   }

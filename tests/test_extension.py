@@ -1,0 +1,456 @@
+import json
+import re
+import shutil
+import subprocess
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parent.parent
+EXTENSION = ROOT / "extension"
+
+NODE_HARNESS = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+
+function load(globals) {
+  vm.runInNewContext(fs.readFileSync(process.argv[1], "utf8"), globals, {
+    filename: process.argv[1]
+  });
+}
+
+function fakeClock() {
+  let nextId = 0;
+  const timers = new Map();
+  return {
+    timers,
+    setTimeout(callback, delay) {
+      timers.set(++nextId, { callback, delay });
+      return nextId;
+    },
+    clearTimeout(id) { timers.delete(id); },
+    fire(delay) {
+      const pending = [...timers].filter(([, timer]) => timer.delay === delay);
+      assert.equal(pending.length, 1);
+      const [id, timer] = pending[0];
+      timers.delete(id);
+      timer.callback();
+    }
+  };
+}
+
+function background(fetchHandler, settings = {}) {
+  const handlers = {};
+  const calls = [];
+  const clock = fakeClock();
+  const listen = (name) => ({ addListener(callback) { handlers[name] = callback; } });
+  let finishRemoval;
+
+  load({
+    console, URL, AbortController, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout,
+    async fetch(url, options) {
+      calls.push({ url, ...options });
+      return fetchHandler(url, options);
+    },
+    chrome: {
+      runtime: { onInstalled: listen("installed"), onMessage: listen("message") },
+      storage: { local: {
+        get(defaults, callback) { callback({ ...defaults, ...settings }); },
+        set() {}
+      } },
+      downloads: {
+        onCreated: listen("download"),
+        async cancel(id) { calls.push({ cancel: id }); },
+        async erase(query) { calls.push({ erase: { ...query } }); }
+      },
+      contextMenus: {
+        onClicked: listen("menuClick"),
+        removeAll(callback) {
+          calls.push({ removeAll: true });
+          finishRemoval = callback;
+        },
+        create(menu) { calls.push({ menu: menu.id }); }
+      },
+      action: {
+        setBadgeText({ text }) { calls.push({ badge: text }); },
+        setBadgeBackgroundColor() {}
+      },
+      alarms: {
+        onAlarm: listen("alarm"),
+        create(name, { when }) { calls.push({ alarm: name, when }); }
+      }
+    }
+  });
+
+  return {
+    calls, handlers, clock,
+    finishRemoval() { finishRemoval(); },
+    download(overrides = {}) {
+      return handlers.download({ id: 42, url: "https://example.org/file", ...overrides });
+    },
+    async message(request) {
+      let response;
+      const completion = new Promise((resolve) => { response = resolve; });
+      assert.equal(handlers.message(request, {}, response), true);
+      return await completion;
+    }
+  };
+}
+
+function ok(data) {
+  return { ok: true, async json() { return data; } };
+}
+
+function abortableRequest({ signal }) {
+  assert.ok(signal instanceof AbortSignal);
+  return new Promise((resolve, reject) => {
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+  });
+}
+
+function mockElement(tag, namespace) {
+  return {
+    tag, namespace, nodeType: 1, children: [], style: {}, attributes: {}, events: {},
+    classList: new Set(),
+    setAttribute(name, value) { this.attributes[name] = value; },
+    removeAttribute(name) { delete this.attributes[name]; },
+    appendChild(child) { this.children.push(child); child.parentElement = this; },
+    append(...children) { children.forEach((child) => this.appendChild(child)); },
+    addEventListener(name, callback) { this.events[name] = callback; },
+    matches(selector) { return this.tag === selector; },
+    querySelector(selector) {
+      for (const child of this.children) {
+        if (child.matches(selector)) return child;
+        const match = child.querySelector(selector);
+        if (match) return match;
+      }
+      return null;
+    }
+  };
+}
+"""
+
+
+class TestExtension(unittest.TestCase):
+    def run_node(self, path, script):
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "node binary must be available in PATH")
+        # An unresolved Chrome callback can otherwise let Node exit successfully.
+        program = NODE_HARNESS + """
+const watchdog = setTimeout(() => {
+  console.error("Chrome callback did not finish");
+  process.exit(2);
+}, 5000);
+
+(async () => {
+""" + script + """
+})().finally(() => clearTimeout(watchdog)).catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+"""
+        proc = subprocess.run(
+            [node, "-e", program, str(EXTENSION / path)],
+            capture_output=True,
+            encoding="utf-8",
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"Node harness failed:\n{proc.stdout}\n{proc.stderr}")
+        self.assertEqual(proc.stderr, "")
+
+    def test_native_download_survives_offline_engine_and_health_timeout(self):
+        self.run_node("scripts/background.js", r"""
+const offline = background(async () => { throw new Error("Connection refused"); });
+await offline.download();
+assert.equal(offline.calls.length, 2);
+assert.ok(offline.calls.every((call) => call.url.endsWith("/api/system")));
+assert.equal(offline.clock.timers.size, 0);
+
+const stalled = background((url, options) => abortableRequest(options));
+const download = stalled.download();
+await Promise.resolve();
+assert.equal(stalled.calls.length, 2);
+stalled.clock.fire(1500);
+await download;
+assert.ok(stalled.calls.every((call) => call.signal.aborted));
+assert.equal(stalled.calls.length, 2);
+""")
+
+    def test_native_filters_apply_before_contacting_the_engine(self):
+        self.run_node("scripts/background.js", r"""
+const disabled = background(() => assert.fail("engine must not be contacted"), { enabled: false });
+await disabled.download();
+assert.deepEqual(disabled.calls, []);
+
+const app = background(() => assert.fail("engine must not be contacted"), { minFileSizeMB: 5 });
+await app.download({ fileSize: 5 * 1024 * 1024 - 1 });
+for (const url of [
+  "blob:https://example.org/file", "data:text/plain,abc", "ftp://example.org/file",
+  "http-something://example.org/file", "http://", "http://127.0.0.1/file",
+  "https://localhost:8443/file", "https://localhost./file"
+]) {
+  await app.download({ url });
+}
+await app.download({ finalUrl: "http://localhost/file" });
+assert.deepEqual(app.calls, []);
+""")
+
+    def test_online_handoff_posts_json_before_canceling_native_download(self):
+        self.run_node("scripts/background.js", r"""
+let acceptDownload;
+const app = background((url, options) => {
+  if (url.includes(":8765/")) return abortableRequest(options);
+  if (url.endsWith("/api/system")) return ok({ active_tasks: 0 });
+  return new Promise((resolve) => { acceptDownload = resolve; });
+}, { minFileSizeMB: 5, threads: 16 });
+
+const handoff = app.download({
+  fileSize: 5 * 1024 * 1024,
+  url: "https://example.org/file?source=http://localhost:8765/",
+  filename: "C:\\Downloads\\../../ .distro?:\u0000.iso. "
+});
+while (!acceptDownload) await new Promise((resolve) => setImmediate(resolve));
+assert.deepEqual(app.calls.map((call) => call.url), [
+  "http://127.0.0.1:8765/api/system",
+  "http://127.0.0.1:8769/api/system",
+  "http://127.0.0.1:8769/api/downloads"
+]);
+assert.equal(app.calls[0].signal.aborted, true);
+const post = app.calls[2];
+assert.equal(post.method, "POST");
+assert.equal(post.headers["Content-Type"], "application/json");
+assert.deepEqual(JSON.parse(post.body), {
+  url: "https://example.org/file?source=http://localhost:8765/",
+  threads: 16, filename: "distro___.iso"
+});
+acceptDownload(ok({ success: true }));
+await handoff;
+assert.deepEqual(app.calls.slice(-2), [{ cancel: 42 }, { erase: { id: 42, state: "interrupted" } }]);
+""")
+
+    def test_rejected_handoff_keeps_native_download(self):
+        self.run_node("scripts/background.js", r"""
+const app = background(async (url) => {
+  if (url.endsWith("/api/system")) return ok({ active_tasks: 0 });
+  return { ok: false };
+});
+await app.download();
+assert.ok(app.calls.some((call) => call.method === "POST"));
+assert.ok(!app.calls.some((call) => call.cancel || call.erase));
+""")
+
+    def test_native_and_video_handoffs_sanitize_filename_and_report_result(self):
+        self.run_node("scripts/background.js", r"""
+const app = background(async () => ok({ success: true }), { minFileSizeMB: 50 });
+for (const filename of ["C:\\cast\\con.txt", "/tmp/PRN", "nUl .mp4", "COM9.zip", "LPT1", " ... "]) {
+  await app.download({ filename, fileSize: -1 });
+}
+const request = { action: "DOWNLOAD_VIDEO", url: "https://example.org/video" };
+assert.equal((await app.message({ ...request, title: "AUX" })).success, true);
+assert.equal((await app.message({ ...request, title: "directory\\ .My?:clip..name. " })).success, true);
+assert.deepEqual(app.calls.filter((call) => call.method === "POST").map((call) => JSON.parse(call.body).filename), [
+  null, null, null, null, null, null, null, "My__clip_name.mp4"
+]);
+const offline = background(async () => { throw new Error("Connection refused"); });
+assert.equal((await offline.message(request)).success, false);
+assert.equal((await offline.message({ action: "DOWNLOAD_VIDEO" })).success, false);
+""")
+
+    def test_install_replaces_context_menus_and_alarm_clears_badge(self):
+        self.run_node("scripts/background.js", r"""
+const app = background(async () => ok({ success: true }));
+app.handlers.installed();
+assert.deepEqual(app.calls, [{ removeAll: true }]);
+app.finishRemoval();
+assert.deepEqual(app.calls.slice(1), [{ menu: "aether-download-link" }, { menu: "aether-download-media" }]);
+await app.message({ action: "DOWNLOAD_VIDEO", url: "https://example.org/video" });
+assert.ok(app.calls.some((call) => call.badge === "⚡"));
+assert.equal(app.clock.timers.size, 0);
+const alarm = app.calls.find((call) => call.alarm);
+assert.ok(alarm.when > Date.now());
+app.handlers.alarm({ name: "unrelated" });
+assert.ok(!app.calls.some((call) => call.badge === ""));
+app.handlers.alarm({ name: alarm.alarm });
+assert.deepEqual(app.calls.at(-1), { badge: "" });
+""")
+
+    def test_content_builds_safe_button_and_reports_video_handoff(self):
+        source = (EXTENSION / "scripts/content.js").read_text(encoding="utf-8")
+        self.assertNotIn("innerHTML", source)
+        self.assertNotRegex(source, r"\balert\s*\(")
+        self.run_node("scripts/content.js", r"""
+const clock = fakeClock();
+const body = mockElement("body");
+const video = mockElement("video");
+body.appendChild(video);
+const document = {
+  body, title: '<img src=x onerror="oops()">',
+  querySelectorAll: () => [video],
+  createElement: mockElement,
+  createElementNS: (namespace, tag) => mockElement(tag, namespace)
+};
+const requests = [];
+const chrome = { runtime: {
+  sendMessage(request, callback) { requests.push({ ...request }); this.respond = callback; }
+} };
+load({
+  document, chrome,
+  window: { getComputedStyle: () => ({ position: "static" }) },
+  MutationObserver: class { observe() {} },
+  setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout
+});
+
+const button = body.children[1];
+assert.equal(button.tag, "button");
+assert.equal(button.type, "button");
+assert.equal(button.className, "aether-video-grabber-btn");
+const [icon, label] = button.children;
+assert.equal(icon.namespace, "http://www.w3.org/2000/svg");
+assert.equal(icon.children[0].tag, "polygon");
+assert.equal(label.textContent, "Descargar con Aether");
+
+const click = () => button.events.click({ preventDefault() {}, stopPropagation() {} });
+video.currentSrc = "blob:https://example.org/video";
+click();
+assert.equal(label.textContent, "Enlace de vídeo no disponible");
+assert.deepEqual(requests, []);
+
+video.currentSrc = "https://example.org/video";
+click();
+click();
+assert.deepEqual(requests, [{ action: "DOWNLOAD_VIDEO", url: video.currentSrc, title: document.title }]);
+assert.equal(label.textContent, "Enviando a Aether…");
+chrome.runtime.respond({ success: true });
+assert.equal(label.textContent, "Enviado a Aether");
+clock.fire(2500);
+assert.equal(label.textContent, "Descargar con Aether");
+assert.equal(button.children[0], icon);
+
+click();
+chrome.runtime.respond({ success: false });
+assert.equal(label.textContent, "No se pudo enviar a Aether");
+""")
+
+    def test_content_observer_debounces_only_relevant_insertions(self):
+        self.run_node("scripts/content.js", r"""
+const clock = fakeClock();
+const body = mockElement("body");
+const videos = [];
+let scans = 0;
+let mutations;
+const document = {
+  body: null,
+  querySelectorAll(selector) { assert.equal(selector, "video"); scans++; return videos; },
+  createElement: mockElement,
+  createElementNS: (namespace, tag) => mockElement(tag, namespace)
+};
+const globals = {
+  document, Node: { ELEMENT_NODE: 1 },
+  window: { getComputedStyle: () => ({ position: "static" }) },
+  MutationObserver: class {
+    constructor(callback) { mutations = callback; }
+    observe(target, options) {
+      assert.equal(target, body);
+      assert.equal(options.childList, true);
+      assert.equal(options.subtree, true);
+    }
+  },
+  setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout
+};
+load(globals);
+assert.equal(scans, 0);
+assert.equal(mutations, undefined);
+document.body = body;
+load(globals);
+assert.equal(scans, 1);
+mutations([{ addedNodes: [{ nodeType: 3 }, mockElement("div")] }, { addedNodes: [] }]);
+assert.equal(clock.timers.size, 0);
+const wrapper = mockElement("div");
+const video = mockElement("video");
+wrapper.appendChild(video);
+videos.push(video);
+mutations([{ addedNodes: [wrapper] }]);
+const [firstTimer] = clock.timers.keys();
+mutations([{ addedNodes: [video] }]);
+assert.equal(clock.timers.has(firstTimer), false);
+assert.equal(scans, 1);
+clock.fire(250);
+assert.equal(scans, 2);
+assert.equal(wrapper.children[1].className, "aether-video-grabber-btn");
+mutations([{ addedNodes: [wrapper.children[1]] }]);
+assert.equal(clock.timers.size, 0);
+""")
+
+    def test_popup_version_persists_threshold_and_handles_runtime_error(self):
+        html = (EXTENSION / "popup/popup.html").read_text(encoding="utf-8")
+        self.assertRegex(html, r'class="badge-tag">\s*v1\.1\s*<')
+        select = re.search(r'<select id="select-min-file-size"[^>]*>(.*?)</select>', html, re.S)
+        self.assertIsNotNone(select)
+        self.assertEqual(re.findall(r'<option value="(\d+)"', select[1]), ["0", "1", "5", "10", "50"])
+        self.run_node("popup/popup.js", r"""
+const select = { ...mockElement("select"), options: ["0", "1", "5", "10", "50"].map((value) => ({ value })),
+  add(option) { this.options.push(option); }
+};
+const elements = {
+  "select-min-file-size": select,
+  "status-dot": mockElement("span"),
+  "status-label": mockElement("div"),
+  "status-sub": mockElement("div"),
+  "toggle-intercept": mockElement("input"),
+  "select-threads": mockElement("select"),
+  "btn-refresh": mockElement("button"),
+  "btn-open-dashboard": mockElement("button")
+};
+const saves = [];
+let lastErrorReads = 0;
+let messageError = { message: "Connection not available" };
+load({
+  document: {
+    addEventListener(name, callback) { assert.equal(name, "DOMContentLoaded"); callback(); },
+    getElementById(id) { return elements[id]; }
+  },
+  Option: class { constructor(label, value) { this.label = label; this.value = value; } },
+  chrome: {
+    storage: { local: {
+      get(defaults, callback) { assert.equal(defaults.minFileSizeMB, 0); callback({ ...defaults, minFileSizeMB: 7 }); },
+      set(config) { saves.push({ ...config }); }
+    } },
+    runtime: {
+      get lastError() { lastErrorReads++; return messageError; },
+      sendMessage(request, callback) {
+        assert.equal(request.action, "CHECK_ENGINE_STATUS");
+        callback(messageError ? undefined : { online: true, port: 8769, info: { active_tasks: 1 } });
+      }
+    }
+  }
+});
+assert.equal(select.value, "7");
+assert.ok(select.options.some((option) => option.value === "7"));
+assert.equal(lastErrorReads, 1);
+assert.equal(elements["status-dot"].className, "status-dot offline");
+select.value = "10";
+select.events.change();
+select.value = "0";
+select.events.change();
+assert.deepEqual(saves, [{ minFileSizeMB: 10 }, { minFileSizeMB: 0 }]);
+messageError = undefined;
+elements["btn-refresh"].events.click();
+assert.equal(lastErrorReads, 2);
+assert.equal(elements["status-dot"].className, "status-dot online");
+""")
+
+    def test_manifest_permissions_match_privacy_policy(self):
+        manifest = json.loads((EXTENSION / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["manifest_version"], 3)
+        self.assertEqual(manifest["version"], "1.1.0")
+        self.assertIn("alarms", manifest["permissions"])
+        policy = (ROOT / "PRIVACY_POLICY.md").read_text(encoding="utf-8")
+        permissions_section = policy.split("## 2. Permissions Justification", 1)[1].split("## 3.", 1)[0]
+        documented = re.findall(r"\*\*`([^`]+)`\*\*", permissions_section)
+        self.assertCountEqual(documented, manifest["permissions"] + manifest["host_permissions"])
+
+
+if __name__ == "__main__":
+    unittest.main()

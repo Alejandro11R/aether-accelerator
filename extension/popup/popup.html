@@ -16,7 +16,7 @@
         </svg>
         <span class="brand-title">AETHER</span>
       </div>
-      <span class="badge-tag">v1.0</span>
+      <span class="badge-tag">v1.1</span>
     </div>
 
     <div class="status-card" id="status-card">
@@ -39,12 +39,23 @@
     </div>
 
     <div class="control-row">
-      <span class="control-label">Conexiones paralelas</span>
-      <select id="select-threads" class="threads-select font-mono">
+      <label class="control-label" for="select-threads">Conexiones paralelas</label>
+      <select id="select-threads" class="control-select">
         <option value="4">4 Hilos</option>
         <option value="8" selected>8 Hilos</option>
         <option value="16">16 Hilos</option>
         <option value="32">32 Hilos</option>
+      </select>
+    </div>
+
+    <div class="control-row">
+      <label class="control-label" for="select-min-file-size">Tamaño mínimo de captura</label>
+      <select id="select-min-file-size" class="control-select">
+        <option value="0" selected>Todo</option>
+        <option value="1">1 MB</option>
+        <option value="5">5 MB</option>
+        <option value="10">10 MB</option>
+        <option value="50">50 MB</option>
       </select>
     </div>
 

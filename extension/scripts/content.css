@@ -27,10 +27,16 @@
 }
 
 .aether-video-wrapper:hover .aether-video-grabber-btn,
-.aether-video-grabber-btn:hover {
+.aether-video-grabber-btn:hover,
+.aether-video-grabber-btn:focus-visible {
   opacity: 1;
   pointer-events: auto;
   transform: translateY(0);
+}
+
+.aether-video-grabber-btn:focus-visible {
+  outline: 2px solid #00f2fe;
+  outline-offset: 2px;
 }
 
 .aether-video-grabber-btn:hover {

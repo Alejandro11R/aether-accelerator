@@ -1,4 +1,5 @@
 mod downloader;
+mod filename;
 mod segment;
 
 use clap::Parser;
@@ -6,6 +7,7 @@ use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
 #[command(name = "aether-core")]
+#[command(version)]
 #[command(about = "Aether High-Speed Download Accelerator — Pure Rust Engine", long_about = None)]
 struct Args {
     /// URL directa del archivo a descargar
@@ -26,16 +28,19 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
     let output_dir = args.output.unwrap_or_else(|| {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-        let descargas = PathBuf::from(&home).join("Descargas").join("Aether");
-        if descargas.parent().map(|p| p.exists()).unwrap_or(false) {
-            descargas
+        let home = std::env::var_os("HOME")
+            .filter(|path| !path.is_empty())
+            .or_else(|| std::env::var_os("USERPROFILE").filter(|path| !path.is_empty()))
+            .map_or_else(|| PathBuf::from("."), PathBuf::from);
+        let descargas = home.join("Descargas");
+        if descargas.is_dir() {
+            descargas.join("Aether")
         } else {
-            PathBuf::from(&home).join("Downloads").join("Aether")
+            home.join("Downloads").join("Aether")
         }
     });
 
-    let dl = downloader::Downloader::new(args.url, output_dir, args.connections);
+    let dl = downloader::Downloader::new(args.url, output_dir, args.connections)?;
     dl.download().await?;
 
     Ok(())

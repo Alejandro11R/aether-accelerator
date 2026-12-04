@@ -1,3 +1,5 @@
+const DEFAULT_THEME = "obsidian";
+
 document.addEventListener("DOMContentLoaded", () => {
   const statusDot = document.getElementById("status-dot");
   const statusLabel = document.getElementById("status-label");
@@ -7,11 +9,22 @@ document.addEventListener("DOMContentLoaded", () => {
   const selectMinFileSize = document.getElementById("select-min-file-size");
   const btnRefresh = document.getElementById("btn-refresh");
   const btnOpenDashboard = document.getElementById("btn-open-dashboard");
+  const themeButtons = [...document.querySelectorAll("[data-set-theme]")];
 
   let activePort = 8765;
 
   // Cargar preferencias
-  chrome.storage.local.get({ enabled: true, threads: 8, primaryPort: 8765, minFileSizeMB: 0 }, (cfg) => {
+  chrome.storage.local.get({
+    enabled: true, threads: 8, primaryPort: 8765, minFileSizeMB: 0, theme: DEFAULT_THEME
+  }, (cfg) => {
+    applyTheme(cfg.theme);
+    for (const button of themeButtons) {
+      button.addEventListener("click", () => {
+        const theme = button.dataset.setTheme;
+        applyTheme(theme);
+        chrome.storage.local.set({ theme });
+      });
+    }
     toggleIntercept.checked = cfg.enabled;
     selectThreads.value = cfg.threads.toString();
     const minFileSize = String(cfg.minFileSizeMB);
@@ -49,6 +62,14 @@ document.addEventListener("DOMContentLoaded", () => {
     chrome.tabs.create({ url: `http://127.0.0.1:${activePort}` });
   });
 
+  function applyTheme(theme) {
+    if (!themeButtons.some((button) => button.dataset.setTheme === theme)) theme = DEFAULT_THEME;
+    document.documentElement.dataset.theme = theme;
+    for (const button of themeButtons) {
+      button.setAttribute("aria-pressed", String(button.dataset.setTheme === theme));
+    }
+  }
+
   function checkStatus() {
     chrome.runtime.sendMessage({ action: "CHECK_ENGINE_STATUS" }, (response) => {
       const messageError = chrome.runtime.lastError;
@@ -56,7 +77,11 @@ document.addEventListener("DOMContentLoaded", () => {
         activePort = response.port;
         statusDot.className = "status-dot online";
         statusLabel.textContent = "Motor Acelerador Activo";
-        statusSub.textContent = `127.0.0.1:${response.port} (${response.info?.active_tasks || 0} activas)`;
+        const activeTasks = response.info?.active_tasks ?? 0;
+        const speed = response.info?.total_speed_bps;
+        const speedLabel = Number.isFinite(speed) && speed > 0 ? ` · ${formatSpeed(speed)}` : "";
+        const activeLabel = activeTasks === 1 ? "activa" : "activas";
+        statusSub.textContent = `127.0.0.1:${activePort}${speedLabel} (${activeTasks} ${activeLabel})`;
       } else {
         statusDot.className = "status-dot offline";
         statusLabel.textContent = "Motor Fuera de Línea";
@@ -65,3 +90,11 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 });
+
+function formatSpeed(bytesPerSecond) {
+  const kilobytes = bytesPerSecond / 1024;
+  if (kilobytes >= 1024) return `${(kilobytes / 1024).toFixed(1)} MB/s`;
+  if (kilobytes >= 1) return `${kilobytes.toFixed(1)} KB/s`;
+  if (bytesPerSecond < 1) return "<1 B/s";
+  return `${Math.round(bytesPerSecond)} B/s`;
+}

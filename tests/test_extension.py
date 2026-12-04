@@ -74,7 +74,7 @@ function background(fetchHandler, settings = {}) {
       },
       action: {
         setBadgeText({ text }) { calls.push({ badge: text }); },
-        setBadgeBackgroundColor() {}
+        setBadgeBackgroundColor({ color }) { calls.push({ badgeColor: color }); }
       },
       alarms: {
         onAlarm: listen("alarm"),
@@ -126,6 +126,58 @@ function mockElement(tag, namespace) {
         if (match) return match;
       }
       return null;
+    }
+  };
+}
+
+function popup(settings = {}, response, messageError) {
+  const root = { dataset: { theme: "obsidian" } };
+  const themes = ["obsidian", "cyber", "oled"].map((theme) => ({
+    ...mockElement("button"), dataset: { setTheme: theme }
+  }));
+  const elements = Object.fromEntries([
+    "status-dot", "status-label", "status-sub", "toggle-intercept", "select-threads",
+    "btn-refresh", "btn-open-dashboard"
+  ].map((id) => [id, mockElement()]));
+  elements["select-min-file-size"] = {
+    ...mockElement("select"), options: ["0", "1", "5", "10", "50"].map((value) => ({ value })),
+    add(option) { this.options.push(option); }
+  };
+  const saves = [];
+  let lastErrorReads = 0;
+  load({
+    document: {
+      documentElement: root,
+      addEventListener(name, callback) { assert.equal(name, "DOMContentLoaded"); callback(); },
+      getElementById(id) { return elements[id]; },
+      querySelectorAll(selector) { assert.equal(selector, "[data-set-theme]"); return themes; }
+    },
+    Option: class { constructor(label, value) { this.label = label; this.value = value; } },
+    chrome: {
+      storage: { local: {
+        get(defaults, callback) {
+          assert.equal(defaults.minFileSizeMB, 0);
+          assert.equal(defaults.theme, "obsidian");
+          callback({ ...defaults, ...settings });
+        },
+        set(config) { saves.push({ ...config }); Object.assign(settings, config); }
+      } },
+      runtime: {
+        get lastError() { lastErrorReads++; return messageError; },
+        sendMessage(request, callback) {
+          assert.equal(request.action, "CHECK_ENGINE_STATUS");
+          callback(response);
+        }
+      }
+    }
+  });
+  return {
+    root, themes, elements, saves,
+    get lastErrorReads() { return lastErrorReads; },
+    refresh(status) {
+      response = status;
+      messageError = undefined;
+      elements["btn-refresh"].events.click();
     }
   };
 }
@@ -258,22 +310,36 @@ assert.equal((await offline.message(request)).success, false);
 assert.equal((await offline.message({ action: "DOWNLOAD_VIDEO" })).success, false);
 """)
 
-    def test_install_replaces_context_menus_and_alarm_clears_badge(self):
+    def test_install_replaces_context_menus(self):
         self.run_node("scripts/background.js", r"""
 const app = background(async () => ok({ success: true }));
 app.handlers.installed();
 assert.deepEqual(app.calls, [{ removeAll: true }]);
 app.finishRemoval();
 assert.deepEqual(app.calls.slice(1), [{ menu: "aether-download-link" }, { menu: "aether-download-media" }]);
-await app.message({ action: "DOWNLOAD_VIDEO", url: "https://example.org/video" });
-assert.ok(app.calls.some((call) => call.badge === "⚡"));
-assert.equal(app.clock.timers.size, 0);
-const alarm = app.calls.find((call) => call.alarm);
-assert.ok(alarm.when > Date.now());
-app.handlers.alarm({ name: "unrelated" });
-assert.ok(!app.calls.some((call) => call.badge === ""));
-app.handlers.alarm({ name: alarm.alarm });
-assert.deepEqual(app.calls.at(-1), { badge: "" });
+""")
+
+    def test_badge_distinguishes_accepted_and_failed_requests_and_clears(self):
+        self.run_node("scripts/background.js", r"""
+const request = { action: "DOWNLOAD_VIDEO", url: "https://example.org/video" };
+for (const [success, text, color] of [[true, "⚡", "#00f2fe"], [false, "!", "#ef4444"]]) {
+  const app = background(async (url) => {
+    if (url.includes(":8765/")) throw new Error("Connection refused");
+    return ok({ success });
+  });
+  assert.equal((await app.message(request)).success, success);
+  assert.deepEqual(app.calls.filter((call) => "badge" in call), [{ badge: text }]);
+  assert.deepEqual(app.calls.filter((call) => "badgeColor" in call), [{ badgeColor: color }]);
+  assert.equal(app.clock.timers.size, 0);
+  const alarms = app.calls.filter((call) => call.alarm);
+  assert.equal(alarms.length, 1);
+  assert.equal(alarms[0].alarm, "aether-clear-badge");
+  assert.ok(alarms[0].when > Date.now());
+  app.handlers.alarm({ name: "unrelated" });
+  assert.ok(!app.calls.some((call) => call.badge === ""));
+  app.handlers.alarm({ name: alarms[0].alarm });
+  assert.deepEqual(app.calls.at(-1), { badge: "" });
+}
 """)
 
     def test_content_builds_safe_button_and_reports_video_handoff(self):
@@ -390,56 +456,83 @@ assert.equal(clock.timers.size, 0);
         self.assertIsNotNone(select)
         self.assertEqual(re.findall(r'<option value="(\d+)"', select[1]), ["0", "1", "5", "10", "50"])
         self.run_node("popup/popup.js", r"""
-const select = { ...mockElement("select"), options: ["0", "1", "5", "10", "50"].map((value) => ({ value })),
-  add(option) { this.options.push(option); }
-};
-const elements = {
-  "select-min-file-size": select,
-  "status-dot": mockElement("span"),
-  "status-label": mockElement("div"),
-  "status-sub": mockElement("div"),
-  "toggle-intercept": mockElement("input"),
-  "select-threads": mockElement("select"),
-  "btn-refresh": mockElement("button"),
-  "btn-open-dashboard": mockElement("button")
-};
-const saves = [];
-let lastErrorReads = 0;
-let messageError = { message: "Connection not available" };
-load({
-  document: {
-    addEventListener(name, callback) { assert.equal(name, "DOMContentLoaded"); callback(); },
-    getElementById(id) { return elements[id]; }
-  },
-  Option: class { constructor(label, value) { this.label = label; this.value = value; } },
-  chrome: {
-    storage: { local: {
-      get(defaults, callback) { assert.equal(defaults.minFileSizeMB, 0); callback({ ...defaults, minFileSizeMB: 7 }); },
-      set(config) { saves.push({ ...config }); }
-    } },
-    runtime: {
-      get lastError() { lastErrorReads++; return messageError; },
-      sendMessage(request, callback) {
-        assert.equal(request.action, "CHECK_ENGINE_STATUS");
-        callback(messageError ? undefined : { online: true, port: 8769, info: { active_tasks: 1 } });
-      }
-    }
-  }
-});
+const app = popup({ minFileSizeMB: 7 }, undefined, { message: "Connection not available" });
+const { elements, saves } = app;
+const select = elements["select-min-file-size"];
 assert.equal(select.value, "7");
 assert.ok(select.options.some((option) => option.value === "7"));
-assert.equal(lastErrorReads, 1);
+assert.equal(app.lastErrorReads, 1);
 assert.equal(elements["status-dot"].className, "status-dot offline");
 select.value = "10";
 select.events.change();
 select.value = "0";
 select.events.change();
 assert.deepEqual(saves, [{ minFileSizeMB: 10 }, { minFileSizeMB: 0 }]);
-messageError = undefined;
-elements["btn-refresh"].events.click();
-assert.equal(lastErrorReads, 2);
+app.refresh({ online: true, port: 8769, info: { active_tasks: 1 } });
+assert.equal(app.lastErrorReads, 2);
 assert.equal(elements["status-dot"].className, "status-dot online");
 """)
+
+    def test_popup_theme_controls_apply_persist_and_restore_selection(self):
+        html = (EXTENSION / "popup/popup.html").read_text(encoding="utf-8")
+        self.assertRegex(html, r'<html\b[^>]*\bdata-theme="obsidian"')
+        self.assertEqual(
+            re.findall(r'<button\b[^>]*data-set-theme="([a-z]+)"[^>]*aria-label="([^"]+)"', html),
+            [("obsidian", "Obsidian"), ("cyber", "Cyber"), ("oled", "Frost")],
+        )
+        self.run_node("popup/popup.js", r"""
+const settings = {};
+const app = popup(settings);
+function assertTheme({ root, themes }, theme) {
+  assert.equal(root.dataset.theme, theme);
+  for (const button of themes) {
+    assert.equal(button.attributes["aria-pressed"], String(button.dataset.setTheme === theme));
+  }
+}
+assertTheme(app, "obsidian");
+assertTheme(popup({ theme: "unsupported" }), "obsidian");
+for (const theme of ["cyber", "oled", "obsidian"]) {
+  app.themes.find((button) => button.dataset.setTheme === theme).events.click();
+  assert.deepEqual(app.saves.at(-1), { theme });
+  assertTheme(app, theme);
+  assertTheme(popup(settings), theme);
+}
+""")
+
+    def test_popup_formats_live_engine_speed_when_positive(self):
+        self.run_node("popup/popup.js", r"""
+const status = { online: true, port: 8769 };
+const app = popup({}, { ...status, info: { total_speed_bps: 13_002_342, active_tasks: 2 } });
+const subtitle = app.elements["status-sub"];
+assert.equal(subtitle.textContent, "127.0.0.1:8769 · 12.4 MB/s (2 activas)");
+app.refresh({ ...status, info: { total_speed_bps: 12_800, active_tasks: 1 } });
+assert.equal(subtitle.textContent, "127.0.0.1:8769 · 12.5 KB/s (1 activa)");
+app.refresh({ ...status, info: { total_speed_bps: 512, active_tasks: 1 } });
+assert.equal(subtitle.textContent, "127.0.0.1:8769 · 512 B/s (1 activa)");
+app.refresh({ ...status, info: { total_speed_bps: 0.2, active_tasks: 1 } });
+assert.equal(subtitle.textContent, "127.0.0.1:8769 · <1 B/s (1 activa)");
+app.refresh({ ...status, info: { total_speed_bps: 0, active_tasks: 0 } });
+assert.equal(subtitle.textContent, "127.0.0.1:8769 (0 activas)");
+app.refresh(status);
+assert.equal(subtitle.textContent, "127.0.0.1:8769 (0 activas)");
+""")
+
+    def test_extension_avoids_inline_handlers_and_popup_uses_static_glass(self):
+        for path in EXTENSION.rglob("*"):
+            if path.suffix not in {".css", ".html", ".js", ".json"}:
+                continue
+            with self.subTest(path=path.relative_to(EXTENSION)):
+                source = path.read_text(encoding="utf-8")
+                self.assertNotRegex(source, r"(?i)\b(?:innerHTML|onclick\s*=)")
+                if path.parent == EXTENSION / "popup":
+                    self.assertNotIn("backdrop-filter", source.lower())
+        css = (EXTENSION / "popup/popup.css").read_text(encoding="utf-8")
+        for token in (
+            '[data-theme="cyber"]', '[data-theme="oled"]', "var(--bg-void)",
+            "radial-gradient(", "var(--inner-glow)", "tabular-nums", "prefers-reduced-motion: reduce",
+        ):
+            with self.subTest(token=token):
+                self.assertIn(token, css)
 
     def test_manifest_permissions_match_privacy_policy(self):
         manifest = json.loads((EXTENSION / "manifest.json").read_text(encoding="utf-8"))

@@ -126,14 +126,14 @@ async function sendToAether(url, filename = null, threads = DEFAULT_CONFIG.threa
       if (response.ok) {
         const data = await response.json();
         if (data.success === true) {
-          notifyUser();
+          notifyUser(true);
           return true;
         }
       }
     } catch {}
   }
 
-  notifyUser();
+  notifyUser(false);
   return false;
 }
 
@@ -163,9 +163,9 @@ function getStoredConfig() {
   });
 }
 
-function notifyUser() {
-  chrome.action.setBadgeText({ text: "⚡" });
-  chrome.action.setBadgeBackgroundColor({ color: "#00f2fe" });
+function notifyUser(success = true) {
+  chrome.action.setBadgeText({ text: success ? "⚡" : "!" });
+  chrome.action.setBadgeBackgroundColor({ color: success ? "#00f2fe" : "#ef4444" });
   chrome.alarms.create(CLEAR_BADGE_ALARM, { when: Date.now() + 3000 });
 }
 

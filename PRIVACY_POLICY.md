@@ -1,6 +1,6 @@
 # Privacy Policy — Aether Download Accelerator Integration
 
-**Last Updated:** November 2026
+**Last Updated:** December 2026
 
 This privacy policy applies to the **Aether Download Accelerator Integration** browser extension ("the Extension") created by Alejandro11R.
 
@@ -12,9 +12,11 @@ The Extension requests the following permissions strictly for functional integra
 
 *   **`downloads`**: Required to intercept native browser file downloads and forward the download URL to the local Aether accelerator engine (`http://127.0.0.1:8765`).
 *   **`contextMenus`**: Allows users to right-click on web links and media files to trigger accelerated downloads via the "Descargar con Aether" action.
-*   **`storage`**: Used exclusively on the user's local machine to persist user preferences (e.g., active thread count, automatic interception toggle).
+*   **`storage`**: Used exclusively on the user's local machine to persist user preferences (e.g., active thread count, automatic interception toggle, and minimum file size for interception).
 *   **`activeTab`**: Used only when the user interacts with the extension to access the active tab context for media detection and download handoff.
-*   **`Host Permissions (<all_urls>)`**: Necessary for the content script to detect HTML5 `<video>` and `<source>` streaming media elements across websites to display the optional floating download button.
+*   **`alarms`**: Clears the temporary extension badge after a download handoff, including when the service worker has been suspended.
+*   **`http://127.0.0.1/*`** and **`http://localhost/*`**: Allow the extension to check the local Aether engine's status and hand off downloads over the loopback interface.
+*   **`<all_urls>`**: Allows the content script to detect HTML5 `<video>` and `<source>` media elements across websites and display the optional floating download button.
 
 ## 3. Data Transmission
 All communication occurs strictly locally between the extension and the local loopback interface (`http://127.0.0.1:8765` or `http://localhost`). No data leaves the user's local device.

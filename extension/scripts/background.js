@@ -10,6 +10,8 @@ const DEFAULT_CONFIG = {
   threads: 8,
   minFileSizeMB: 0 // Interceptar todo por defecto
 };
+const ENGINE_CHECK_TIMEOUT_MS = 1500;
+const CLEAR_BADGE_ALARM = "aether-clear-badge";
 
 // Inicialización de menús contextuales y configuración
 chrome.runtime.onInstalled.addListener(() => {
@@ -17,16 +19,18 @@ chrome.runtime.onInstalled.addListener(() => {
     chrome.storage.local.set(cfg);
   });
 
-  chrome.contextMenus.create({
-    id: "aether-download-link",
-    title: "⚡ Descargar enlace con Aether",
-    contexts: ["link"]
-  });
+  chrome.contextMenus.removeAll(() => {
+    chrome.contextMenus.create({
+      id: "aether-download-link",
+      title: "⚡ Descargar enlace con Aether",
+      contexts: ["link"]
+    });
 
-  chrome.contextMenus.create({
-    id: "aether-download-media",
-    title: "⚡ Descargar multimedia con Aether",
-    contexts: ["video", "audio", "image"]
+    chrome.contextMenus.create({
+      id: "aether-download-media",
+      title: "⚡ Descargar multimedia con Aether",
+      contexts: ["video", "audio", "image"]
+    });
   });
 });
 
@@ -45,46 +49,67 @@ chrome.downloads.onCreated.addListener(async (downloadItem) => {
   if (!cfg.enabled) return;
 
   const url = downloadItem.url || downloadItem.finalUrl;
-  if (!url || !url.startsWith("http")) return;
+  if (!isInterceptableUrl(url)) return;
+  if (downloadItem.finalUrl && !isInterceptableUrl(downloadItem.finalUrl)) return;
+  if (downloadItem.fileSize > 0 && downloadItem.fileSize < cfg.minFileSizeMB * 1024 * 1024) return;
 
-  // Evitar bucles con descargas internas de extensiones o blobs temporales
-  if (url.startsWith("blob:") || url.startsWith("data:") || url.includes("127.0.0.1:") || url.includes("localhost:")) {
-    return;
-  }
+  const engine = await checkEngineStatus(cfg);
+  if (!engine.online) return;
 
-  // Cancelar la descarga lenta nativa del navegador
+  // Conservar la descarga nativa hasta que Aether acepte la transferencia.
+  const filename = sanitizeFilename(downloadItem.filename);
+  if (!await sendToAether(url, filename, cfg.threads, [engine.port])) return;
+
   try {
     await chrome.downloads.cancel(downloadItem.id);
-    await chrome.downloads.erase({ id: downloadItem.id });
+    await chrome.downloads.erase({ id: downloadItem.id, state: "interrupted" });
   } catch (e) {
     console.warn("No se pudo cancelar la descarga nativa:", e);
   }
-
-  // Transferir al acelerador Aether
-  const filename = downloadItem.filename ? downloadItem.filename.split(/[\/\\]/).pop() : null;
-  sendToAether(url, filename, cfg.threads);
 });
+
+function isInterceptableUrl(url) {
+  if (typeof url !== "string" || !/^https?:\/\//.test(url)) return false;
+  try {
+    const hostname = new URL(url).hostname.replace(/\.$/, "");
+    return hostname !== "127.0.0.1" && hostname !== "localhost";
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeFilename(filename) {
+  if (typeof filename !== "string") return null;
+
+  const basename = filename.split(/[\/\\]/).pop()
+    .replace(/[\\/*?:"<>|\u0000-\u001f\u007f-\u009f]/g, "_")
+    .replace(/^[.\s]+|[.\s]+$/g, "");
+  const stem = basename.split(".", 1)[0].trim();
+  if (!basename || /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i.test(stem)) return null;
+  return basename.replace(/\.{2,}/g, "_");
+}
 
 // Comunicación con content scripts (Sniffer de vídeo)
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
-  if (request.action === "DOWNLOAD_VIDEO" && request.url) {
-    sendToAether(request.url, request.title ? `${request.title}.mp4` : null);
-    sendResponse({ success: true });
+  if (request.action === "DOWNLOAD_VIDEO") {
+    const title = sanitizeFilename(request.title);
+    const download = request.url ? sendToAether(request.url, title ? title + ".mp4" : null) : Promise.resolve(false);
+    download.then((success) => sendResponse({ success }), () => sendResponse({ success: false }));
+    return true;
   } else if (request.action === "CHECK_ENGINE_STATUS") {
-    checkEngineStatus().then(status => sendResponse(status));
-    return true; // Asíncrono
+    checkEngineStatus().then((status) => sendResponse(status), () => sendResponse({ online: false }));
+    return true;
   }
 });
 
 /**
  * Envía la petición de descarga al motor local Aether probando puertos automáticamente.
  */
-async function sendToAether(url, filename = null, threads = 8) {
-  const cfg = await getStoredConfig();
-  const ports = [cfg.primaryPort, cfg.fallbackPort].filter(Boolean);
-
-  let success = false;
-  let lastError = null;
+async function sendToAether(url, filename = null, threads = DEFAULT_CONFIG.threads, ports) {
+  if (!ports) {
+    const cfg = await getStoredConfig();
+    ports = [cfg.primaryPort, cfg.fallbackPort].filter(Boolean);
+  }
 
   for (const port of ports) {
     try {
@@ -92,44 +117,44 @@ async function sendToAether(url, filename = null, threads = 8) {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          url: url,
-          threads: threads || cfg.threads,
-          filename: filename
+          url,
+          threads,
+          filename
         })
       });
 
       if (response.ok) {
         const data = await response.json();
-        if (data.success) {
-          success = true;
-          notifyUser("Descarga iniciada en Aether", `${filename || 'Archivo'} acelerado con ${threads || cfg.threads} hilos.`);
-          break;
+        if (data.success === true) {
+          notifyUser();
+          return true;
         }
       }
-    } catch (err) {
-      lastError = err;
-    }
+    } catch {}
   }
 
-  if (!success) {
-    notifyUser("Aether no responde", "Asegúrate de que el motor de Aether esté ejecutándose en 127.0.0.1.");
-  }
+  notifyUser();
+  return false;
 }
 
-async function checkEngineStatus() {
-  const cfg = await getStoredConfig();
-  const ports = [cfg.primaryPort, cfg.fallbackPort];
+async function checkEngineStatus(cfg) {
+  cfg ??= await getStoredConfig();
+  const ports = new Set([cfg.primaryPort, cfg.fallbackPort].filter(Boolean));
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), ENGINE_CHECK_TIMEOUT_MS);
 
-  for (const port of ports) {
-    try {
-      const resp = await fetch(`http://127.0.0.1:${port}/api/system`);
-      if (resp.ok) {
-        const data = await resp.json();
-        return { online: true, port: port, info: data };
-      }
-    } catch (e) {}
+  try {
+    return await Promise.any(Array.from(ports, async (port) => {
+      const response = await fetch(`http://127.0.0.1:${port}/api/system`, { signal: controller.signal });
+      if (!response.ok) throw new Error("El motor no está disponible");
+      return { online: true, port, info: await response.json() };
+    }));
+  } catch {
+    return { online: false };
+  } finally {
+    clearTimeout(timeout);
+    controller.abort();
   }
-  return { online: false };
 }
 
 function getStoredConfig() {
@@ -138,9 +163,12 @@ function getStoredConfig() {
   });
 }
 
-function notifyUser(title, message) {
-  // Notificación simple vía badge o consola
+function notifyUser() {
   chrome.action.setBadgeText({ text: "⚡" });
   chrome.action.setBadgeBackgroundColor({ color: "#00f2fe" });
-  setTimeout(() => chrome.action.setBadgeText({ text: "" }), 3000);
+  chrome.alarms.create(CLEAR_BADGE_ALARM, { when: Date.now() + 3000 });
 }
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === CLEAR_BADGE_ALARM) chrome.action.setBadgeText({ text: "" });
+});

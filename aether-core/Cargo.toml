@@ -1,6 +1,6 @@
 [package]
 name = "aether-core"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 authors = ["Alejandro11R"]
 description = "High-speed multi-threaded download engine in pure Rust with dynamic chunk segmentation."

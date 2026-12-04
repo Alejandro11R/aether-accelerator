@@ -108,6 +108,16 @@
       <div class="section-header">
         <h2>Cola de Transferencias</h2>
         <span class="counter-badge font-mono" id="downloads-count">0</span>
+        <span class="paste-hint"><kbd>Ctrl+V</kbd> para pegar un enlace</span>
+        <div class="queue-controls">
+          <div class="queue-filters" role="group" aria-label="Filtrar descargas">
+            <button type="button" class="queue-filter" data-filter="all" aria-pressed="true">Todas</button>
+            <button type="button" class="queue-filter" data-filter="active" aria-pressed="false">Activas</button>
+            <button type="button" class="queue-filter" data-filter="completed" aria-pressed="false">Completadas</button>
+            <button type="button" class="queue-filter" data-filter="error" aria-pressed="false">Error</button>
+          </div>
+          <button type="button" class="btn-secondary" id="btn-clear-completed" disabled>Limpiar completadas</button>
+        </div>
       </div>
 
       <div class="downloads-list" id="downloads-list">
@@ -123,6 +133,7 @@
           <p>Pega un enlace para descargar a máxima velocidad saturando el ancho de banda con segmentación concurrente.</p>
         </div>
       </div>
+      <p class="queue-filter-empty" id="queue-filter-empty" role="status" hidden>No hay descargas que coincidan con este filtro.</p>
     </main>
   </div>
 
@@ -192,7 +203,7 @@
 
         <div class="modal-footer">
           <button type="button" class="btn-ghost" id="btn-cancel-modal">Cancelar</button>
-          <button type="submit" class="btn-primary glow-button">
+          <button type="submit" class="btn-primary glow-button" id="btn-submit-download">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
               <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
             </svg>

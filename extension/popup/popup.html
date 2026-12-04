@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="es">
+<html lang="es" data-theme="obsidian">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -11,23 +11,24 @@
   <div class="popup-container">
     <div class="popup-header">
       <div class="brand">
-        <svg class="brand-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <svg class="brand-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
           <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
         </svg>
         <span class="brand-title">AETHER</span>
+        <span class="badge-tag">v1.1</span>
       </div>
-      <span class="badge-tag">v1.1</span>
+      <div class="theme-dial" role="group" aria-label="Tema del popup">
+        <button type="button" class="dial-btn" data-set-theme="obsidian" aria-label="Obsidian" aria-pressed="true" title="Obsidian"></button>
+        <button type="button" class="dial-btn" data-set-theme="cyber" aria-label="Cyber" aria-pressed="false" title="Cyber"></button>
+        <button type="button" class="dial-btn" data-set-theme="oled" aria-label="Frost" aria-pressed="false" title="Frost"></button>
+      </div>
     </div>
 
     <div class="status-card" id="status-card">
-      <div class="status-left">
-        <span class="status-dot" id="status-dot"></span>
-        <div>
-          <div class="status-label" id="status-label">Verificando motor...</div>
-          <div class="status-sub" id="status-sub">127.0.0.1</div>
-        </div>
-      </div>
-      <button class="btn-refresh" id="btn-refresh" title="Reconectar">↻</button>
+      <span class="status-dot" id="status-dot" aria-hidden="true"></span>
+      <div class="status-label" id="status-label">Verificando motor...</div>
+      <button type="button" class="btn-refresh" id="btn-refresh" aria-label="Reconectar" title="Reconectar">↻</button>
+      <div class="status-sub" id="status-sub">127.0.0.1</div>
     </div>
 
     <div class="control-group">

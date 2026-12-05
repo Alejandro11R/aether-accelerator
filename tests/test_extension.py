@@ -40,7 +40,7 @@ function fakeClock() {
   };
 }
 
-function background(fetchHandler, settings = {}) {
+function background(fetchHandler, settings = {}, { cookies, userAgent } = {}) {
   const handlers = {};
   const calls = [];
   const clock = fakeClock();
@@ -49,15 +49,17 @@ function background(fetchHandler, settings = {}) {
 
   load({
     console, URL, AbortController, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout,
+    navigator: userAgent === undefined ? undefined : { userAgent },
     async fetch(url, options) {
       calls.push({ url, ...options });
       return fetchHandler(url, options);
     },
     chrome: {
+      cookies,
       runtime: { onInstalled: listen("installed"), onMessage: listen("message") },
       storage: { local: {
         get(defaults, callback) { callback({ ...defaults, ...settings }); },
-        set() {}
+        set(config) { calls.push({ stored: { ...config } }); }
       } },
       downloads: {
         onCreated: listen("download"),
@@ -89,10 +91,10 @@ function background(fetchHandler, settings = {}) {
     download(overrides = {}) {
       return handlers.download({ id: 42, url: "https://example.org/file", ...overrides });
     },
-    async message(request) {
+    async message(request, sender = {}) {
       let response;
       const completion = new Promise((resolve) => { response = resolve; });
-      assert.equal(handlers.message(request, {}, response), true);
+      assert.equal(handlers.message(request, sender, response), true);
       return await completion;
     }
   };
@@ -210,6 +212,7 @@ const watchdog = setTimeout(() => {
             check=False,
         )
         self.assertEqual(proc.returncode, 0, f"Node harness failed:\n{proc.stdout}\n{proc.stderr}")
+        self.assertEqual(proc.stdout, "")
         self.assertEqual(proc.stderr, "")
 
     def test_native_download_survives_offline_engine_and_health_timeout(self):
@@ -246,21 +249,39 @@ for (const url of [
   await app.download({ url });
 }
 await app.download({ finalUrl: "http://localhost/file" });
+await app.download({ url: "blob:https://example.org/file", finalUrl: "https://example.org/file" });
+await app.download({ fileSize: 1, finalUrl: "https://example.org/file" });
 assert.deepEqual(app.calls, []);
 """)
 
     def test_online_handoff_posts_json_before_canceling_native_download(self):
         self.run_node("scripts/background.js", r"""
 let acceptDownload;
+const finalUrl = "https://cdn.example.org/file?source=http://localhost:8765/";
+const referrer = "https://example.org/downloads";
+const cookieQueries = [];
 const app = background((url, options) => {
   if (url.includes(":8765/")) return abortableRequest(options);
   if (url.endsWith("/api/system")) return ok({ active_tasks: 0 });
   return new Promise((resolve) => { acceptDownload = resolve; });
-}, { minFileSizeMB: 5, threads: 16 });
+}, { minFileSizeMB: 5, threads: 16 }, {
+  cookies: {
+    async getAll(query) {
+      cookieQueries.push({ ...query });
+      return [
+        { name: "session", value: "test-session" }, { name: "empty", value: "" },
+        { name: "", value: "invalid" }, { name: "bad;name", value: "invalid" }
+      ];
+    }
+  },
+  userAgent: "Aether Test Browser"
+});
 
 const handoff = app.download({
   fileSize: 5 * 1024 * 1024,
-  url: "https://example.org/file?source=http://localhost:8765/",
+  url: "https://example.org/file",
+  finalUrl,
+  referrer,
   filename: "C:\\Downloads\\../../ .distro?:\u0000.iso. "
 });
 while (!acceptDownload) await new Promise((resolve) => setImmediate(resolve));
@@ -273,14 +294,93 @@ assert.equal(app.calls[0].signal.aborted, true);
 const post = app.calls[2];
 assert.equal(post.method, "POST");
 assert.equal(post.headers["Content-Type"], "application/json");
+assert.deepEqual(cookieQueries, [{ url: finalUrl }]);
 assert.deepEqual(JSON.parse(post.body), {
-  url: "https://example.org/file?source=http://localhost:8765/",
-  threads: 16, filename: "distro___.iso"
+  url: finalUrl,
+  threads: 16, filename: "distro___.iso",
+  headers: { Cookie: "session=test-session; empty=", Referer: referrer, "User-Agent": "Aether Test Browser" }
 });
 acceptDownload(ok({ success: true }));
 await handoff;
 assert.deepEqual(app.calls.slice(-2), [{ cancel: 42 }, { erase: { id: 42, state: "interrupted" } }]);
+assert.ok(!app.calls.some((call) => "stored" in call));
 """)
+
+    def test_context_menu_and_video_handoffs_forward_session_headers(self):
+        self.run_node("scripts/background.js", r"""
+const cookieQueries = [];
+const app = background(async () => ok({ success: true }), {}, {
+  cookies: {
+    async getAll(query) {
+      cookieQueries.push({ ...query });
+      return [{ name: "session", value: "test-session" }];
+    }
+  }
+});
+const linkUrl = "https://cdn.example.org/file";
+const mediaUrl = "https://cdn.example.org/audio";
+const videoUrl = "https://cdn.example.org/video";
+const pageUrl = "https://example.org/article";
+const tab = { url: "https://example.org/tab" };
+const sender = { tab: { url: "https://example.org/player" } };
+await app.handlers.menuClick({ menuItemId: "aether-download-link", linkUrl, pageUrl }, tab);
+await app.handlers.menuClick({ menuItemId: "aether-download-media", srcUrl: mediaUrl }, tab);
+assert.equal((await app.message({ action: "DOWNLOAD_VIDEO", url: videoUrl }, sender)).success, true);
+
+assert.deepEqual(cookieQueries, [linkUrl, mediaUrl, videoUrl].map((url) => ({ url })));
+const bodies = app.calls.filter((call) => call.method === "POST").map((call) => JSON.parse(call.body));
+assert.deepEqual(bodies, [[linkUrl, pageUrl], [mediaUrl, tab.url], [videoUrl, sender.tab.url]].map(([url, referrer]) => ({
+  url, filename: null, threads: 8, headers: { Cookie: "session=test-session", Referer: referrer }
+})));
+assert.ok(!app.calls.some((call) => "stored" in call));
+""")
+
+    def test_cookie_errors_and_invalid_referrers_do_not_block_handoffs(self):
+        self.run_node("scripts/background.js", r"""
+const lookupError = new Error("cookie lookup denied");
+const cases = [
+  [async () => [], "chrome-extension://extension-id/page.html"],
+  [async () => { throw lookupError; }, "about:blank"],
+  [() => { throw lookupError; }, "https://"],
+  [undefined, undefined]
+];
+const url = "https://example.org/video";
+for (const [getAll, referrer] of cases) {
+  const app = background(async () => ok({ success: true }), {}, {
+    cookies: getAll && { getAll }, userAgent: "   "
+  });
+  const result = await app.message({ action: "DOWNLOAD_VIDEO", url }, { tab: { url: referrer } });
+  assert.equal(result.success, true);
+  const [post] = app.calls.filter((call) => call.method === "POST");
+  assert.deepEqual(JSON.parse(post.body), { url, filename: null, threads: 8 });
+}
+
+const app = background(async () => ok({ success: true }), {}, {
+  cookies: { async getAll() { throw lookupError; } }, userAgent: "Aether Test Browser"
+});
+const referrer = "http://example.org/player";
+await app.download({ url, referrer });
+const [post] = app.calls.filter((call) => call.method === "POST");
+assert.deepEqual(JSON.parse(post.body).headers, { Referer: referrer, "User-Agent": "Aether Test Browser" });
+assert.ok(app.calls.some((call) => call.cancel === 42));
+""")
+
+    def test_session_handoff_stays_on_loopback(self):
+        self.run_node("scripts/background.js", r"""
+const app = background(async () => ok({ success: true }), {
+  primaryPort: "8765@example.org:80", fallbackPort: "8769"
+}, { cookies: { async getAll() { return [{ name: "session", value: "test-session" }]; } } });
+assert.equal((await app.message({ action: "DOWNLOAD_VIDEO", url: "https://example.org/video" })).success, true);
+const posts = app.calls.filter((call) => call.method === "POST");
+assert.deepEqual(posts.map(({ url, redirect }) => ({ url, redirect })), [
+  { url: "http://127.0.0.1:8769/api/downloads", redirect: "error" }
+]);
+assert.equal(JSON.parse(posts[0].body).headers.Cookie, "session=test-session");
+""")
+
+    def test_background_has_no_cookie_logging(self):
+        source = (EXTENSION / "scripts/background.js").read_text(encoding="utf-8")
+        self.assertNotRegex(source, r"(?is)\bconsole\s*\.\s*\w+\s*\([^;]*\bcookies?\b")
 
     def test_rejected_handoff_keeps_native_download(self):
         self.run_node("scripts/background.js", r"""
@@ -314,9 +414,12 @@ assert.equal((await offline.message({ action: "DOWNLOAD_VIDEO" })).success, fals
         self.run_node("scripts/background.js", r"""
 const app = background(async () => ok({ success: true }));
 app.handlers.installed();
-assert.deepEqual(app.calls, [{ removeAll: true }]);
+assert.deepEqual(app.calls, [
+  { stored: { enabled: true, primaryPort: 8765, fallbackPort: 8769, threads: 8, minFileSizeMB: 0 } },
+  { removeAll: true }
+]);
 app.finishRemoval();
-assert.deepEqual(app.calls.slice(1), [{ menu: "aether-download-link" }, { menu: "aether-download-media" }]);
+assert.deepEqual(app.calls.slice(-2), [{ menu: "aether-download-link" }, { menu: "aether-download-media" }]);
 """)
 
     def test_badge_distinguishes_accepted_and_failed_requests_and_clears(self):
@@ -539,10 +642,12 @@ assert.equal(subtitle.textContent, "127.0.0.1:8769 (0 activas)");
         self.assertEqual(manifest["manifest_version"], 3)
         self.assertEqual(manifest["version"], "1.2.0")
         self.assertIn("alarms", manifest["permissions"])
+        self.assertIn("cookies", manifest["permissions"])
         policy = (ROOT / "PRIVACY_POLICY.md").read_text(encoding="utf-8")
         permissions_section = policy.split("## 2. Permissions Justification", 1)[1].split("## 3.", 1)[0]
         documented = re.findall(r"\*\*`([^`]+)`\*\*", permissions_section)
         self.assertCountEqual(documented, manifest["permissions"] + manifest["host_permissions"])
+        self.assertRegex(permissions_section, r"\*\*`cookies`\*\*: [^\n]*`http://127\.0\.0\.1`[^\n]*")
 
 
 if __name__ == "__main__":

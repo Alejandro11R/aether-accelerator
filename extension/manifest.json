@@ -29,6 +29,7 @@
   ],
   "permissions": [
     "downloads",
+    "cookies",
     "contextMenus",
     "storage",
     "activeTab",

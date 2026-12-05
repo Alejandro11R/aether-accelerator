@@ -43,7 +43,8 @@ class QueueManager:
         threads: int = 8,
         filename: Optional[str] = None,
         output_dir: Optional[str] = None,
-        speed_limit_bps: int = 0
+        speed_limit_bps: int = 0,
+        headers: Optional[Dict[str, str]] = None,
     ) -> DownloadTask:
         target_dir = validate_output_dir(output_dir, self.download_dir)
         safe_filename = (
@@ -61,7 +62,8 @@ class QueueManager:
             custom_filename=safe_filename,
             connections=threads,
             speed_limit_bps=speed_limit_bps,
-            on_update=self._on_task_update
+            on_update=self._on_task_update,
+            request_headers=headers,
         )
         self.tasks[task_id] = task
 

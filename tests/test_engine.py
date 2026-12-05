@@ -17,12 +17,15 @@ from types import SimpleNamespace
 from unittest.mock import patch
 import aiohttp
 from aiohttp import web
+from aiohttp.test_utils import TestServer
+from yarl import URL
 
 # Añadir raíz al path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from core.segment import Segment
 from core.engine import DownloadTask, RateLimiter
+from core.resolvers.google_drive import GoogleDriveResolver
 
 class TestSegmentationLogic(unittest.TestCase):
     def test_segment_math(self):
@@ -1390,6 +1393,314 @@ class TestFullDownloadIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session_d.head_calls, 1)
         self.assertEqual(session_d.get_calls, 1)
         self.assertEqual(task_d.total_size, 2048)
+
+
+class LocalDriveResolver(GoogleDriveResolver):
+    def matches_html(self, url):
+        return URL(url).host == "127.0.0.1"
+
+
+class TestHTTPSessionIntegration(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        output_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(output_dir.cleanup)
+        self.output_dir = output_dir.name
+
+    async def _start_server(self, app):
+        server = TestServer(app, host="127.0.0.1")
+        await server.start_server()
+        self.addAsyncCleanup(server.close)
+        return server
+
+    @staticmethod
+    def _range_response(request, payload):
+        headers = {
+            "Accept-Ranges": "bytes",
+            "Content-Length": str(len(payload)),
+            "ETag": '"session-test-v1"',
+        }
+        if request.method == "HEAD":
+            return web.Response(headers=headers)
+
+        start, end = map(int, request.headers["Range"].removeprefix("bytes=").split("-"))
+        chunk = payload[start:end + 1]
+        headers["Content-Range"] = f"bytes {start}-{end}/{len(payload)}"
+        headers["Content-Length"] = str(len(chunk))
+        return web.Response(status=206, body=chunk, headers=headers)
+
+    async def test_redirect_reuses_final_url_and_shared_cookiejar_for_all_workers(self):
+        payload = b"0123456789abcdef"
+        requests = []
+        forwarded = {
+            "Referer": "https://browser.example.org/downloads",
+            "User-Agent": "Browser handoff test",
+        }
+
+        async def begin(request):
+            requests.append((request.method, request.path))
+            for key, value in forwarded.items():
+                self.assertEqual(request.headers[key], value)
+            self.assertEqual(request.cookies["session"], "a=b")
+            response = web.HTTPFound("/payload.bin")
+            response.set_cookie("redirect", "allowed")
+            raise response
+
+        async def payload_handler(request):
+            requests.append((request.method, request.path))
+            for key, value in forwarded.items():
+                self.assertEqual(request.headers[key], value)
+            self.assertEqual(request.cookies["redirect"], "allowed")
+            response = self._range_response(request, payload)
+            if request.method == "HEAD":
+                self.assertEqual(request.cookies["session"], "a=b")
+                response.set_cookie("session", "rotated")
+            else:
+                self.assertEqual(request.cookies["session"], "rotated")
+            return response
+
+        app = web.Application()
+        app.router.add_get("/start", begin)
+        app.router.add_get("/payload.bin", payload_handler)
+        server = await self._start_server(app)
+        url = str(server.make_url("/start"))
+        task = DownloadTask(
+            "redirect", url, self.output_dir, connections=2,
+            request_headers={"cookie": "session=a=b; invalid-pair", **forwarded},
+        )
+        await task.start()
+
+        self.assertEqual(task.status, "completed", task.error_message)
+        self.assertEqual(task.url, url)
+        self.assertEqual(task.resolved_url, str(server.make_url("/payload.bin")))
+        self.assertEqual(task._request_headers, {})
+        self.assertEqual(requests, [
+            ("HEAD", "/start"), ("HEAD", "/payload.bin"),
+            ("GET", "/payload.bin"), ("GET", "/payload.bin"),
+        ])
+        with open(task.output_path, "rb") as output:
+            self.assertEqual(output.read(), payload)
+
+    async def test_redirect_to_unrelated_host_does_not_forward_browser_cookie(self):
+        seen_cookies = []
+
+        async def begin(request):
+            seen_cookies.append(request.cookies)
+            raise web.HTTPFound(str(server.make_url("/payload.bin").with_host("localhost")))
+
+        async def payload_handler(request):
+            seen_cookies.append(request.cookies)
+            return web.Response(body=b"payload")
+
+        app = web.Application()
+        app.router.add_get("/start", begin)
+        app.router.add_get("/payload.bin", payload_handler)
+        server = await self._start_server(app)
+        task = DownloadTask(
+            "cross-host", str(server.make_url("/start")), self.output_dir,
+            request_headers={"Cookie": "private=source-only"},
+        )
+        await task.start()
+
+        self.assertEqual(task.status, "completed", task.error_message)
+        self.assertEqual(seen_cookies, [{"private": "source-only"}, {}, {}])
+        self.assertEqual(task.resolved_url, str(server.make_url("/payload.bin").with_host("localhost")))
+
+    async def test_seed_cookie_only_for_trusted_drive_hosts_and_secure_urls(self):
+        task = DownloadTask(
+            "google-cookie", "https://drive.google.com/file/d/id/view", self.output_dir,
+            request_headers={"Cookie": "session=drive-token"},
+        )
+        urls = {
+            "https://drive.google.com/file/d/id/view": True,
+            "https://drive.usercontent.google.com/download": True,
+            "http://drive.usercontent.google.com/download": False,
+            "https://drive.google.com.evil.org/download": False,
+            "https://accounts.google.com/ServiceLogin": False,
+        }
+        async with aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True)) as session:
+            for url, expected in urls.items():
+                with self.subTest(url=url):
+                    task._seed_session_cookies(session, url)
+                    self.assertEqual("session" in session.cookie_jar.filter_cookies(URL(url)), expected)
+        self.assertNotIn("Cookie", task._build_request_headers({"cookie": "unexpected=token"}))
+
+    async def test_drive_form_after_ranged_probe_resolves_to_segmented_download(self):
+        payload = b"fake-drive-file" * 1024
+        form = (
+            '<span class="uc-name-size"><a>Informe final.zip</a> (20 KB)</span>'
+            '<form id="download-form" action="/confirmed">'
+            '<input type="hidden" name="confirm" value="yes">'
+            '<input type="hidden" name="uuid" value="mock-uuid">'
+            '<input type="hidden" name="at" value="a+b&amp;c">'
+            '</form>'
+        )
+        page_requests = []
+        ranges = []
+
+        async def interstitial(request):
+            range_header = request.headers.get("Range")
+            page_requests.append((request.method, range_header))
+            if request.method == "HEAD":
+                return web.Response(status=405)
+            if range_header:
+                return web.Response(
+                    status=206, text=form[:1], content_type="text/html",
+                    headers={"Content-Range": f"bytes 0-0/{len(form)}"},
+                )
+            response = web.Response(text=form, content_type="text/html")
+            response.set_cookie("confirmation", "cookie")
+            return response
+
+        async def confirmed(request):
+            self.assertEqual(dict(request.query), {"confirm": "yes", "uuid": "mock-uuid", "at": "a+b&c"})
+            self.assertEqual(request.cookies["confirmation"], "cookie")
+            self.assertEqual(request.headers["X-Resolver"], "extra-value")
+            if request.method == "GET":
+                ranges.append(request.headers["Range"])
+            return self._range_response(request, payload)
+
+        app = web.Application()
+        app.router.add_route("*", "/landing", interstitial)
+        app.router.add_get("/confirmed", confirmed)
+        server = await self._start_server(app)
+        task = DownloadTask("drive", str(server.make_url("/landing")), self.output_dir, connections=3)
+
+        class ResolverWithHeaders(LocalDriveResolver):
+            async def resolve_html(self, url, html_text, session, headers):
+                result = await super().resolve_html(url, html_text, session, headers)
+                result.extra_headers = {"X-Resolver": "extra-value"}
+                return result
+
+        with patch("core.resolvers._RESOLVERS", (ResolverWithHeaders(),)):
+            await task.start()
+
+        self.assertEqual(task.status, "completed", task.error_message)
+        self.assertEqual(task.filename, "Informe final.zip")
+        self.assertEqual(URL(task.resolved_url).path, "/confirmed")
+        self.assertEqual(page_requests, [("HEAD", None), ("GET", "bytes=0-0"), ("GET", None)])
+        self.assertEqual(len(set(ranges)), 3)
+        with open(task.output_path, "rb") as output:
+            self.assertEqual(output.read(), payload)
+
+    async def test_unexpected_html_head_fetches_body_without_range_and_stops(self):
+        requests = []
+
+        async def interstitial(request):
+            requests.append((request.method, request.headers.get("Range")))
+            return web.Response(text="<html>Access denied</html>", content_type="application/xhtml+xml")
+
+        app = web.Application()
+        app.router.add_get("/payload", interstitial)
+        server = await self._start_server(app)
+        task = DownloadTask("html", str(server.make_url("/payload")), self.output_dir)
+        await task.start()
+
+        self.assertEqual(task.status, "error")
+        self.assertIn("página HTML", task.error_message)
+        self.assertEqual(requests, [("HEAD", None), ("GET", None)])
+        self.assertEqual(os.listdir(self.output_dir), [])
+
+    async def test_interstitial_is_followed_at_most_once(self):
+        requests = []
+
+        async def interstitial(request):
+            requests.append((request.method, request.path))
+            return web.Response(
+                text='<form id="download-form" action="/loop"></form>', content_type="text/html",
+            )
+
+        app = web.Application()
+        app.router.add_get("/first", interstitial)
+        app.router.add_get("/loop", interstitial)
+        server = await self._start_server(app)
+        task = DownloadTask("loop", str(server.make_url("/first")), self.output_dir)
+        with patch("core.resolvers._RESOLVERS", (LocalDriveResolver(),)):
+            await task.start()
+
+        self.assertEqual(task.status, "error")
+        self.assertIn("página HTML", task.error_message)
+        self.assertEqual(requests, [("HEAD", "/first"), ("GET", "/first"), ("HEAD", "/loop"), ("GET", "/loop")])
+
+    async def test_html_attachment_and_rfc5987_filename_take_priority(self):
+        html = "<html>Saved document</html>"
+
+        async def document(request):
+            disposition = (
+                "attachment; filename=legacy.htm; filename*=UTF-8''Informe%20t%C3%A9cnico.html"
+                if request.path == "/without-language" else
+                "Attachment; filename*=utf-8'es'Gu%C3%ADa.html; filename=\"legacy.htm\""
+            )
+            return web.Response(text=html, content_type="text/html",
+                                headers={"Content-Disposition": disposition})
+
+        app = web.Application()
+        app.router.add_get("/without-language", document)
+        app.router.add_get("/with-language", document)
+        server = await self._start_server(app)
+        for path, filename in (("/without-language", "Informe técnico.html"), ("/with-language", "Guía.html")):
+            with self.subTest(path=path):
+                task = DownloadTask("html-file", str(server.make_url(path)), self.output_dir)
+                await task.start()
+                self.assertEqual(task.status, "completed", task.error_message)
+                self.assertEqual(task.filename, filename)
+                with open(task.output_path, encoding="utf-8") as output:
+                    self.assertEqual(output.read(), html)
+
+    async def test_html_file_requested_by_path_or_custom_filename_is_accepted(self):
+        async def document(request):
+            return web.Response(text="<html>Document</html>", content_type="text/html")
+
+        app = web.Application()
+        app.router.add_get("/page.HTM", document)
+        app.router.add_get("/page", document)
+        server = await self._start_server(app)
+        for path, filename in (("/page.HTM", None), ("/page", "custom.html")):
+            with self.subTest(path=path):
+                task = DownloadTask("html-file", str(server.make_url(path)), self.output_dir, custom_filename=filename)
+                await task.start()
+                self.assertEqual(task.status, "completed", task.error_message)
+                self.assertEqual(task.filename, filename or "page.HTM")
+
+    async def test_private_headers_never_appear_in_resume_metadata_or_task_dict(self):
+        private = {
+            "Cookie": "sid=only-in-memory",
+            "Referer": "https://browser.example.org/private-ref",
+            "User-Agent": "private-browser-agent",
+        }
+        worker_started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def payload_handler(request):
+            if request.method == "GET":
+                worker_started.set()
+                await release.wait()
+            return self._range_response(request, b"some data")
+
+        app = web.Application()
+        app.router.add_get("/data", payload_handler)
+        server = await self._start_server(app)
+        task = DownloadTask(
+            "privacy", str(server.make_url("/data")), self.output_dir, connections=2, request_headers=private,
+        )
+        job = asyncio.create_task(task.start())
+        try:
+            await asyncio.wait_for(worker_started.wait(), timeout=2)
+            await task.pause()
+            await job
+        finally:
+            release.set()
+            if not job.done():
+                job.cancel()
+                await asyncio.gather(job, return_exceptions=True)
+
+        self.assertEqual(task.status, "paused")
+        with open(task.meta_path, encoding="utf-8") as metadata:
+            state = json.load(metadata)
+        for data in (state, task.to_dict()):
+            self.assertEqual(data["url"], task.url)
+            dump = json.dumps(data)
+            for forbidden in ("headers", "resolved_url", *private, *private.values()):
+                self.assertNotIn(forbidden, dump)
 
 
 if __name__ == "__main__":

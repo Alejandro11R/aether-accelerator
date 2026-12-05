@@ -7,6 +7,7 @@ validación de entradas REST, listado /static y confinamiento en QueueManager.
 import os
 import sys
 import asyncio
+import json
 import subprocess
 import tempfile
 import threading
@@ -52,9 +53,11 @@ class TestServerSecurity(AioHTTPTestCase):
 
         # Servidor HTTP mock local para descargas válidas durante los tests
         self.mock_payload = b"AETHER_SERVER_SECURITY_MOCK_PAYLOAD_" * 128
+        self.mock_requests = []
         mock_app = web.Application()
 
         async def handle_mock_file(request):
+            self.mock_requests.append(request.headers)
             if request.method == "HEAD":
                 return web.Response(
                     headers={
@@ -131,6 +134,78 @@ class TestServerSecurity(AioHTTPTestCase):
         data = await resp.json()
         self.assertTrue(data["success"])
         return data["task"]["id"]
+
+    async def test_download_headers_are_forwarded_without_rest_or_websocket_exposure(self):
+        private = {
+            "Cookie": "sid=handoff-secret",
+            "Referer": "https://browser.example.org/private",
+            "User-Agent": "Handoff custom agent",
+        }
+        origin = {"Origin": f"http://127.0.0.1:{self.server.port}"}
+        async with self.client.ws_connect("/ws", headers=origin) as ws:
+            self.assertEqual((await ws.receive_json(timeout=2))["type"], "init")
+            response = await self.client.post(
+                "/api/downloads",
+                json={
+                    "url": self.mock_url, "threads": 2, "filename": "handoff.bin",
+                    "headers": {**{key.lower(): f" {value} " for key, value in private.items()},
+                                "X-Ignored": "blocked-value"},
+                },
+                headers=origin,
+            )
+            self.assertEqual(response.status, 200)
+            added = await response.json()
+            self.assertTrue(added["success"])
+            task_id = added["task"]["id"]
+            events = []
+            while len(events) < 10:
+                event = await ws.receive_json(timeout=2)
+                events.append(event)
+                if event["type"] == "task_updated" and event["task"]["status"] in ("completed", "error"):
+                    break
+
+        self.assertIn("task_added", [event["type"] for event in events])
+        self.assertEqual(events[-1]["task"]["id"], task_id)
+        self.assertEqual(events[-1]["task"]["status"], "completed")
+        self.assertGreaterEqual(len(self.mock_requests), 3)
+        for headers in self.mock_requests:
+            for key, value in private.items():
+                self.assertEqual(headers[key], value)
+            self.assertNotIn("X-Ignored", headers)
+
+        response = await self.client.get("/api/downloads", headers=origin)
+        self.assertEqual(response.status, 200)
+        downloads = await response.json()
+        self.assertEqual(downloads["downloads"][0]["id"], task_id)
+        async with self.client.ws_connect("/ws", headers=origin) as ws:
+            init = await ws.receive_json(timeout=2)
+            self.assertEqual(init["downloads"][0]["id"], task_id)
+
+        for payload in (added, downloads, init, *events):
+            serialized = json.dumps(payload).lower()
+            for forbidden in ("headers", "resolved_url", "blocked-value", *private, *private.values()):
+                self.assertNotIn(forbidden.lower(), serialized)
+
+    async def test_download_rejects_invalid_header_objects_and_values(self):
+        origin = {"Origin": f"http://127.0.0.1:{self.server.port}"}
+        for raw_headers in (
+            [], "Cookie: invalid-secret", {"Cookie": 123}, {"X-Ignored": None},
+            {"Cookie": "sid=invalid-secret\r\nInjected: value"},
+            {"X-Ignored\n": "invalid-secret"},
+            {"Referer": "javascript:invalid-secret"},
+        ):
+            with self.subTest(raw_headers=raw_headers):
+                response = await self.client.post(
+                    "/api/downloads",
+                    json={"url": self.mock_url, "headers": raw_headers},
+                    headers=origin,
+                )
+                self.assertEqual(response.status, 400)
+                payload = await response.json()
+                self.assertEqual(set(payload), {"error"})
+                self.assertNotIn("invalid-secret", payload["error"])
+        self.assertEqual(self.app[MANAGER_KEY].get_all(), [])
+        self.assertEqual(self.mock_requests, [])
 
     async def test_static_directory_listing_disabled_and_asset_served(self):
         resp_dir = await self.client.get("/static/")

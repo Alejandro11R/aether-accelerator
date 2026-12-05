@@ -6,8 +6,8 @@ y confinamiento de directorios de salida multiplataforma.
 
 import os
 import re
-from typing import FrozenSet, Optional
-from urllib.parse import unquote
+from typing import Dict, FrozenSet, Optional
+from urllib.parse import unquote, urlparse
 
 WINDOWS_RESERVED_NAMES: FrozenSet[str] = frozenset(
     {
@@ -22,6 +22,43 @@ WINDOWS_RESERVED_NAMES: FrozenSet[str] = frozenset(
 
 _INVALID_FILENAME_CHARS_RE = re.compile(r'[\\/*?:"<>|]')
 _WINDOWS_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
+_REQUEST_HEADER_RULES = {
+    "cookie": ("Cookie", 16384),
+    "referer": ("Referer", 2048),
+    "user-agent": ("User-Agent", 1024),
+}
+
+
+def sanitize_request_headers(raw_headers) -> Dict[str, str]:
+    """Valida y normaliza las cabeceras aceptadas para una descarga."""
+    if raw_headers is None:
+        return {}
+    if not isinstance(raw_headers, dict):
+        raise ValueError("Las cabeceras deben ser un objeto JSON")
+
+    headers = {}
+    for key, value in raw_headers.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise ValueError("Las claves y valores de las cabeceras deben ser texto")
+        if any(char in key or char in value for char in "\r\n\x00"):
+            raise ValueError("Las cabeceras contienen caracteres de control no permitidos")
+
+        rule = _REQUEST_HEADER_RULES.get(key.lower())
+        value = value.strip()
+        if rule is None or not value:
+            continue
+        name, max_length = rule
+        if len(value) > max_length:
+            raise ValueError(f"La cabecera {name} supera el límite de {max_length} caracteres")
+        if name == "Referer":
+            try:
+                parsed = urlparse(value)
+            except ValueError:
+                raise ValueError("La cabecera Referer debe contener una URL HTTP o HTTPS válida") from None
+            if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                raise ValueError("La cabecera Referer debe contener una URL HTTP o HTTPS válida")
+        headers[name] = value
+    return headers
 
 
 def _replace_invalid_and_control_chars(value: str) -> str:

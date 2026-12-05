@@ -10,13 +10,19 @@ import json
 import time
 import asyncio
 import aiohttp
+from http.cookies import CookieError, SimpleCookie
 from typing import Dict, List, Optional, Callable
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
+from yarl import URL
 
+from core.resolvers import ResolvedDownload, ResolveError, resolve_html_interstitial, resolve_url
+from core.resolvers.base import read_interstitial
+from core.resolvers.google_drive import DRIVE_HOSTS
 from core.segment import Segment
 from core.security import (
     validate_custom_filename,
     sanitize_remote_filename,
+    sanitize_request_headers,
     ensure_within_directory,
 )
 
@@ -24,6 +30,30 @@ MIN_SPLIT_CHUNK = 2 * 1024 * 1024  # 2MB mínimo para dividir un segmento
 BUFFER_SIZE = 64 * 1024            # 64KB por paquete de lectura
 MAX_RETRIES = 5
 PERMANENT_HTTP_ERRORS = frozenset({400, 401, 403, 404, 405, 410, 416})
+DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/126.0.0.0 Safari/537.36 Aether/1.0"
+)
+INTERSTITIAL_ERROR = "El servidor devolvió una página HTML en lugar del archivo"
+_DISPOSITION_PARAM = re.compile(r';\s*([^\s;=]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^;]*))')
+_UTF8_FILENAME = re.compile(r"^utf-8'[^']*'(.+)$", re.IGNORECASE)
+
+
+def _content_disposition_filename(content_disposition: str) -> Optional[str]:
+    filename = None
+    for name, quoted, bare in _DISPOSITION_PARAM.findall(content_disposition):
+        value = re.sub(r'\\(["\\])', r'\1', quoted) if quoted else bare.strip()
+        if name.lower() == "filename":
+            filename = filename or value
+        elif name.lower() == "filename*":
+            extended = _UTF8_FILENAME.fullmatch(value)
+            if extended and not re.search(r"%(?![0-9a-f]{2})", extended[1], re.IGNORECASE):
+                try:
+                    return unquote(extended[1], errors="strict")
+                except UnicodeDecodeError:
+                    pass
+    return filename
+
 
 class RateLimiter:
     """Implementación Token Bucket para limitar el ancho de banda sin jitter."""
@@ -73,9 +103,15 @@ class DownloadTask:
         speed_limit_bps: int = 0,
         on_update: Optional[Callable] = None,
         retry_base_delay: float = 0.5,
+        request_headers: Optional[Dict[str, str]] = None,
     ):
         self.task_id = task_id
         self.url = url
+        self.resolved_url: str = url
+        self._request_headers = sanitize_request_headers(request_headers)
+        self._resolver_headers: Dict[str, str] = {}
+        self._resolver_filename: Optional[str] = None
+        self._seeded_cookie_hosts = set()
         self.output_dir = output_dir
         if custom_filename is not None:
             self.custom_filename = validate_custom_filename(custom_filename)
@@ -131,57 +167,140 @@ class DownloadTask:
         remaining = self.total_size - self.bytes_downloaded
         return max(0, int(remaining / self.speed_bps))
 
+    def _seed_session_cookies(self, session: aiohttp.ClientSession, target_url: str) -> None:
+        raw_cookie = self._request_headers.get("Cookie")
+        if not raw_cookie:
+            return
+
+        original, target = URL(self.url), URL(target_url)
+        source_host, host = original.raw_host, target.raw_host
+        if not host or host in self._seeded_cookie_hosts or target.scheme not in ("http", "https"):
+            return
+        if original.scheme == "https" and target.scheme != "https":
+            return
+        if source_host != host and not (
+            target.scheme == "https" and source_host in DRIVE_HOSTS and host in DRIVE_HOSTS
+        ):
+            return
+
+        pairs = {}
+        for pair in raw_cookie.split(";"):
+            cookie = SimpleCookie()
+            try:
+                cookie.load(pair.strip())
+            except CookieError:
+                continue
+            for name, morsel in cookie.items():
+                morsel["path"] = "/"
+                if target.scheme == "https":
+                    morsel["secure"] = True
+                pairs.setdefault(name, morsel)
+        session.cookie_jar.update_cookies(pairs, response_url=target)
+        self._seeded_cookie_hosts.add(host)
+
+    def _build_request_headers(self, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+        headers = {"User-Agent": self._request_headers.get("User-Agent", DEFAULT_USER_AGENT)}
+        if "Referer" in self._request_headers:
+            headers["Referer"] = self._request_headers["Referer"]
+        headers.update(self._resolver_headers)
+        if extra:
+            headers.update(extra)
+        return {key: value for key, value in headers.items() if key.lower() != "cookie"}
+
+    def _apply_resolution(self, session: aiohttp.ClientSession, resolved: ResolvedDownload) -> None:
+        self.resolved_url = resolved.url
+        self._seed_session_cookies(session, self.resolved_url)
+        if resolved.suggested_filename:
+            self._resolver_filename = resolved.suggested_filename
+        if resolved.extra_headers:
+            self._resolver_headers.update(resolved.extra_headers)
+
+    def _is_html_interstitial(self, resp: aiohttp.ClientResponse) -> bool:
+        content_type = resp.headers.get("Content-Type", "").lower()
+        if not content_type.startswith(("text/html", "application/xhtml+xml")):
+            return False
+        disposition = resp.headers.get("Content-Disposition", "").partition(";")[0].strip().lower()
+        html_extensions = (".html", ".htm")
+        return (
+            disposition != "attachment"
+            and not (self.custom_filename or "").lower().endswith(html_extensions)
+            and not unquote(urlparse(str(resp.url)).path).lower().endswith(html_extensions)
+        )
+
     async def probe(self, session: aiohttp.ClientSession) -> bool:
-        """Sondea la URL para obtener metadatos y verificar si acepta descargas segmentadas."""
-        headers = {
-            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 Aether/1.0",
-            "Accept": "*/*"
-        }
-        probe_timeout = aiohttp.ClientTimeout(total=10)
-        
+        """Sondea metadatos y resuelve como máximo un formulario intersticial."""
+        timeout = aiohttp.ClientTimeout(total=10)
         try:
-            # 1. Intentar HEAD request
-            async with session.head(self.url, headers=headers, allow_redirects=True, timeout=probe_timeout) as resp:
-                if resp.status == 200:
-                    self._parse_headers(resp)
-                    return True
-        except (aiohttp.ClientConnectorError, aiohttp.InvalidURL) as e:
-            self.error_message = f"Error al conectar con la URL: {str(e)}"
+            for can_resolve in (True, False):
+                headers = self._build_request_headers({"Accept": "*/*"})
+                head_interstitial = False
+                try:
+                    async with session.head(
+                        self.resolved_url, headers=headers, allow_redirects=True, timeout=timeout
+                    ) as resp:
+                        if resp.status == 200:
+                            self.resolved_url = str(resp.url)
+                            self._seed_session_cookies(session, self.resolved_url)
+                            head_interstitial = self._is_html_interstitial(resp)
+                            if not head_interstitial:
+                                self._parse_headers(resp)
+                                return True
+                except (aiohttp.ClientConnectorError, aiohttp.InvalidURL):
+                    raise
+                except Exception:
+                    pass
+
+                range_attempts = (False,) if head_interstitial else (True, False)
+                for use_range in range_attempts:
+                    get_headers = {**headers, "Range": "bytes=0-0"} if use_range else headers
+                    async with session.get(
+                        self.resolved_url, headers=get_headers, allow_redirects=True, timeout=timeout
+                    ) as resp:
+                        interstitial = self._is_html_interstitial(resp)
+                        if resp.status not in (200, 206):
+                            if can_resolve and interstitial and resp.status in (401, 403, 429):
+                                await resolve_html_interstitial(
+                                    str(resp.url), await read_interstitial(resp), session, headers,
+                                )
+                            self.error_message = f"Servidor respondió con código HTTP {resp.status}"
+                            return False
+
+                        self.resolved_url = str(resp.url)
+                        self._seed_session_cookies(session, self.resolved_url)
+                        if not interstitial:
+                            self._parse_headers(resp)
+                            self.supports_range = self.supports_range or resp.status == 206
+                            return True
+                        if not can_resolve:
+                            break
+                        if use_range and resp.status == 206:
+                            continue
+                        resolved = await resolve_html_interstitial(
+                            self.resolved_url, await read_interstitial(resp), session, headers,
+                        )
+                        if resolved is not None:
+                            self._apply_resolution(session, resolved)
+                            break
+                        self.error_message = INTERSTITIAL_ERROR
+                        return False
+        except ResolveError as error:
+            self.error_message = str(error)
             return False
         except Exception:
-            pass
-
-        # 2. Fallback a GET con Range de 1 byte si HEAD falla o es bloqueado por CDN
-        try:
-            get_headers = headers.copy()
-            get_headers["Range"] = "bytes=0-0"
-            async with session.get(self.url, headers=get_headers, allow_redirects=True, timeout=probe_timeout) as resp:
-                if resp.status in (200, 206):
-                    self._parse_headers(resp)
-                    if resp.status == 206:
-                        self.supports_range = True
-                    return True
-                else:
-                    self.error_message = f"Servidor respondió con código HTTP {resp.status}"
-                    return False
-        except Exception as e:
-            self.error_message = f"Error al conectar con la URL: {str(e)}"
+            self.error_message = "Error al conectar con la URL"
             return False
+
+        self.error_message = INTERSTITIAL_ERROR
+        return False
 
     def _parse_headers(self, resp: aiohttp.ClientResponse):
         # Resolver nombre de archivo una sola vez (preservando fallbacks en reanudación)
         if not self.custom_filename and not self._filename_resolved:
-            cd = resp.headers.get("Content-Disposition", "")
-            match = re.search(
-                r'filename\*?=(?:UTF-8\'[^\']*\')?["\']?([^"\';\r\n]+)["\']?',
-                cd,
-                re.IGNORECASE,
+            raw_name = (
+                _content_disposition_filename(resp.headers.get("Content-Disposition", ""))
+                or self._resolver_filename
+                or os.path.basename(urlparse(str(resp.url)).path)
             )
-            if match:
-                raw_name = match.group(1).strip()
-            else:
-                path = urlparse(str(resp.url)).path
-                raw_name = os.path.basename(path)
 
             fallback = f"download_{int(time.time())}.bin"
             self.filename = sanitize_remote_filename(raw_name, fallback=fallback)
@@ -447,11 +566,30 @@ class DownloadTask:
         self.last_sample_time = self.start_time
         self.last_sample_bytes = self.bytes_downloaded
         self._workers = []
+        self.resolved_url = self.url
+        self._resolver_filename = None
+        self._resolver_headers.clear()
+        self._seeded_cookie_hosts.clear()
 
         os.makedirs(self.output_dir, exist_ok=True)
 
         connector = aiohttp.TCPConnector(limit=64)
-        async with aiohttp.ClientSession(connector=connector) as session:
+        async with aiohttp.ClientSession(
+            connector=connector, cookie_jar=aiohttp.CookieJar(unsafe=True)
+        ) as session:
+            try:
+                self._seed_session_cookies(session, self.url)
+                resolved = await resolve_url(self.url, session, self._build_request_headers())
+                self._apply_resolution(session, resolved)
+            except ResolveError as error:
+                self.status = "error"
+                self.error_message = str(error)
+                return
+            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+                self.status = "error"
+                self.error_message = "Error al resolver la URL de descarga"
+                return
+
             # 1. Sondear siempre para obtener ETag, tamaño y soporte Range actuales
             success = await self.probe(session)
             if not success:
@@ -561,6 +699,10 @@ class DownloadTask:
                         speed_sampler.cancel()
                     await asyncio.gather(speed_sampler, return_exceptions=True)
 
+        if self.status == "completed":
+            self._request_headers.clear()
+            self._resolver_headers.clear()
+
     async def _consume_inline_200(
         self,
         resp: aiohttp.ClientResponse,
@@ -614,9 +756,9 @@ class DownloadTask:
             async with self._lock:
                 self._mark_segment_paused(segment, unknown_size=(expected_size == 0), downloaded=offset)
             return
-        except Exception as e:
+        except Exception:
             async with self._lock:
-                self._set_error_state(segment, f"Error de transmisión: {e}")
+                self._set_error_state(segment, "Error de transmisión")
             return
 
         async with self._lock:
@@ -634,17 +776,20 @@ class DownloadTask:
                 req_end = segment.end_byte
                 segment.status = "downloading"
 
-            headers = {
-                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) Aether/1.0",
-                "Range": f"bytes={req_start}-{req_end}"
-            }
+            headers = self._build_request_headers({"Range": f"bytes={req_start}-{req_end}"})
 
             try:
                 async with session.get(
-                    self.url,
+                    self.resolved_url,
                     headers=headers,
+                    allow_redirects=True,
                     timeout=aiohttp.ClientTimeout(total=None, sock_read=30),
                 ) as resp:
+                    if resp.status in (200, 206) and self._is_html_interstitial(resp):
+                        async with self._lock:
+                            self._set_error_state(segment, INTERSTITIAL_ERROR)
+                        return
+
                     if resp.status == 200:
                         async with self._lock:
                             can_degrade = len(self.segments) == 1 and segment.current_byte == 0
@@ -740,7 +885,7 @@ class DownloadTask:
                     else:
                         self._mark_segment_paused(segment)
                 break
-            except Exception as e:
+            except Exception:
                 if self._stop_event.is_set():
                     async with self._lock:
                         self._mark_segment_paused(segment)
@@ -748,7 +893,7 @@ class DownloadTask:
                 next_retry = await self._wait_for_retry(
                     segment,
                     retries,
-                    f"Error de red tras {MAX_RETRIES} reintentos: {e}",
+                    f"Error de red tras {MAX_RETRIES} reintentos",
                 )
                 if next_retry is None:
                     return
@@ -800,7 +945,7 @@ class DownloadTask:
     async def _single_stream_download(self, session: aiohttp.ClientSession):
         """Descarga lineal en streaming para servidores que no aceptan Range."""
         seg = self.segments[0]
-        headers = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) Aether/1.0"}
+        headers = self._build_request_headers()
         retries = 0
 
         try:
@@ -808,8 +953,9 @@ class DownloadTask:
                 seg.status = "downloading"
                 try:
                     async with session.get(
-                        self.url,
+                        self.resolved_url,
                         headers=headers,
+                        allow_redirects=True,
                         timeout=aiohttp.ClientTimeout(total=None, sock_read=30),
                     ) as resp:
                         if resp.status in PERMANENT_HTTP_ERRORS:
@@ -827,6 +973,10 @@ class DownloadTask:
                                 return
                             retries = next_retry
                             continue
+
+                        if self._is_html_interstitial(resp):
+                            self._set_error_state(seg, INTERSTITIAL_ERROR)
+                            return
 
                         if self.total_size == 0:
                             cl = resp.headers.get("Content-Length")
@@ -873,7 +1023,7 @@ class DownloadTask:
                         downloaded=self.bytes_downloaded,
                     )
                     return
-                except Exception as e:
+                except Exception:
                     if self._stop_event.is_set():
                         self._mark_segment_paused(
                             seg,
@@ -882,12 +1032,12 @@ class DownloadTask:
                         )
                         return
                     if self.bytes_downloaded > 0:
-                        self._set_error_state(seg, f"Error de transmisión: {e}")
+                        self._set_error_state(seg, "Error de transmisión")
                         return
                     next_retry = await self._wait_for_retry(
                         seg,
                         retries,
-                        f"Error de red tras {MAX_RETRIES} reintentos: {e}",
+                        f"Error de red tras {MAX_RETRIES} reintentos",
                         use_lock=False,
                     )
                     if next_retry is None:

@@ -13,7 +13,7 @@ from typing import Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 from aiohttp import web, WSMsgType, WSCloseCode
 from core.manager import QueueManager
-from core.security import validate_output_dir
+from core.security import sanitize_request_headers, validate_output_dir
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 ALLOWED_EXTENSION_SCHEMES = frozenset({"chrome-extension", "moz-extension"})
@@ -328,12 +328,14 @@ def create_app(
         try:
             threads = _parse_int_param(body, "threads", 8, min_value=1, max_value=32)
             speed_limit = _parse_int_param(body, "speed_limit_bps", 0, min_value=0)
+            headers = sanitize_request_headers(body.get("headers"))
             task = await manager.add_download(
                 url=url,
                 threads=threads,
                 filename=filename,
                 output_dir=custom_dir,
                 speed_limit_bps=speed_limit,
+                headers=headers,
             )
         except (ValueError, TypeError) as e:
             return web.json_response({"error": str(e)}, status=400)

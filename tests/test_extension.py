@@ -554,7 +554,7 @@ assert.equal(clock.timers.size, 0);
 
     def test_popup_version_persists_threshold_and_handles_runtime_error(self):
         html = (EXTENSION / "popup/popup.html").read_text(encoding="utf-8")
-        self.assertRegex(html, r'class="badge-tag">\s*v1\.2\s*<')
+        self.assertRegex(html, r'class="badge-tag">\s*v1\.3\s*<')
         select = re.search(r'<select id="select-min-file-size"[^>]*>(.*?)</select>', html, re.S)
         self.assertIsNotNone(select)
         self.assertEqual(re.findall(r'<option value="(\d+)"', select[1]), ["0", "1", "5", "10", "50"])
@@ -640,7 +640,7 @@ assert.equal(subtitle.textContent, "127.0.0.1:8769 (0 activas)");
     def test_manifest_permissions_match_privacy_policy(self):
         manifest = json.loads((EXTENSION / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["manifest_version"], 3)
-        self.assertEqual(manifest["version"], "1.2.0")
+        self.assertEqual(manifest["version"], "1.3.0")
         self.assertIn("alarms", manifest["permissions"])
         self.assertIn("cookies", manifest["permissions"])
         policy = (ROOT / "PRIVACY_POLICY.md").read_text(encoding="utf-8")

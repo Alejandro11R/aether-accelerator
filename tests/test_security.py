@@ -9,12 +9,52 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from core.security import (
     ensure_within_directory,
     sanitize_remote_filename,
+    sanitize_request_headers,
     validate_custom_filename,
     validate_output_dir,
 )
 
 
 class TestSecurityValidation(unittest.TestCase):
+    def test_sanitize_request_headers_normalizes_only_allowed_nonempty_values(self):
+        raw = {
+            "cOoKiE": "  session=123  ",
+            "REFERER": " https://example.org/path ",
+            "uSeR-aGeNt": "   ",
+            "Authorization": "Bearer secret",
+            "X-Other": "value",
+        }
+        self.assertEqual(sanitize_request_headers(raw), {
+            "Cookie": "session=123",
+            "Referer": "https://example.org/path",
+        })
+        self.assertEqual(sanitize_request_headers(None), {})
+        self.assertEqual(sanitize_request_headers({"User-Agent": " Aether Test "}), {"User-Agent": "Aether Test"})
+        self.assertEqual(sanitize_request_headers({"Referer": "http://localhost"}), {"Referer": "http://localhost"})
+
+    def test_sanitize_request_headers_rejects_types_and_controls_even_in_ignored_headers(self):
+        invalid_headers = [[], "Cookie: a=b", 12, {1: "x"}, {"Ignored": 42}]
+        for char in "\r\n\x00":
+            invalid_headers.extend(({"Ignored" + char: "value"}, {"Ignored": "value" + char}))
+        for raw in invalid_headers:
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                sanitize_request_headers(raw)
+
+    def test_sanitize_request_headers_rejects_invalid_referers(self):
+        for referer in ("javascript:alert(1)", "//example.org", "https:///room", "https://[invalid"):
+            with self.subTest(referer=referer), self.assertRaisesRegex(ValueError, "Referer"):
+                sanitize_request_headers({"Referer": referer})
+
+    def test_sanitize_request_headers_enforces_limits_after_trimming(self):
+        for name, limit, prefix in (
+            ("Cookie", 16384, "sid="), ("Referer", 2048, "https://example.org/"), ("User-Agent", 1024, ""),
+        ):
+            with self.subTest(name=name):
+                value = prefix + "a" * (limit - len(prefix))
+                self.assertEqual(sanitize_request_headers({name: f" {value} "}), {name: value})
+                with self.assertRaisesRegex(ValueError, name):
+                    sanitize_request_headers({name: value + "a"})
+
     def test_validate_custom_filename_accepts_safe_names(self):
         self.assertEqual(validate_custom_filename("  ubuntu-24.04.iso  "), "ubuntu-24.04.iso")
         self.assertEqual(validate_custom_filename("archivo_v1.2.tar.gz"), "archivo_v1.2.tar.gz")

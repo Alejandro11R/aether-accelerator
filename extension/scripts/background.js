@@ -36,10 +36,11 @@ chrome.runtime.onInstalled.addListener(() => {
 
 // Manejo de clics en el menú contextual
 chrome.contextMenus.onClicked.addListener((info, tab) => {
+  const options = { referrer: info.pageUrl || tab?.url };
   if (info.menuItemId === "aether-download-link" && info.linkUrl) {
-    sendToAether(info.linkUrl);
+    return sendToAether(info.linkUrl, undefined, undefined, undefined, options);
   } else if (info.menuItemId === "aether-download-media" && info.srcUrl) {
-    sendToAether(info.srcUrl);
+    return sendToAether(info.srcUrl, undefined, undefined, undefined, options);
   }
 });
 
@@ -48,9 +49,9 @@ chrome.downloads.onCreated.addListener(async (downloadItem) => {
   const cfg = await getStoredConfig();
   if (!cfg.enabled) return;
 
-  const url = downloadItem.url || downloadItem.finalUrl;
+  const url = downloadItem.finalUrl || downloadItem.url;
   if (!isInterceptableUrl(url)) return;
-  if (downloadItem.finalUrl && !isInterceptableUrl(downloadItem.finalUrl)) return;
+  if (downloadItem.url && !isInterceptableUrl(downloadItem.url)) return;
   if (downloadItem.fileSize > 0 && downloadItem.fileSize < cfg.minFileSizeMB * 1024 * 1024) return;
 
   const engine = await checkEngineStatus(cfg);
@@ -58,7 +59,7 @@ chrome.downloads.onCreated.addListener(async (downloadItem) => {
 
   // Conservar la descarga nativa hasta que Aether acepte la transferencia.
   const filename = sanitizeFilename(downloadItem.filename);
-  if (!await sendToAether(url, filename, cfg.threads, [engine.port])) return;
+  if (!await sendToAether(url, filename, cfg.threads, [engine.port], { referrer: downloadItem.referrer })) return;
 
   try {
     await chrome.downloads.cancel(downloadItem.id);
@@ -68,14 +69,45 @@ chrome.downloads.onCreated.addListener(async (downloadItem) => {
   }
 });
 
-function isInterceptableUrl(url) {
+function isHttpUrl(url) {
   if (typeof url !== "string" || !/^https?:\/\//.test(url)) return false;
   try {
-    const hostname = new URL(url).hostname.replace(/\.$/, "");
-    return hostname !== "127.0.0.1" && hostname !== "localhost";
+    return Boolean(new URL(url).hostname);
   } catch {
     return false;
   }
+}
+
+function isInterceptableUrl(url) {
+  if (!isHttpUrl(url)) return false;
+  const hostname = new URL(url).hostname.replace(/\.$/, "");
+  return hostname !== "127.0.0.1" && hostname !== "localhost";
+}
+
+async function getCookiesHeader(url) {
+  if (!isHttpUrl(url)) return null;
+  try {
+    const cookies = await chrome.cookies?.getAll?.({ url });
+    if (!Array.isArray(cookies)) return null;
+    return cookies
+      .filter((cookie) => typeof cookie?.name === "string" && /^[!#$%&'*+.^_`|~\w-]+$/.test(cookie.name)
+        && typeof cookie.value === "string")
+      .map(({ name, value }) => `${name}=${value}`)
+      .join("; ") || null;
+  } catch {
+    return null;
+  }
+}
+
+async function buildRequestHeaders(url, referrer) {
+  const headers = {};
+  const cookies = await getCookiesHeader(url);
+  if (cookies !== null) headers.Cookie = cookies;
+  if (isHttpUrl(referrer)) headers.Referer = referrer;
+  if (typeof navigator !== "undefined" && typeof navigator.userAgent === "string" && navigator.userAgent.trim()) {
+    headers["User-Agent"] = navigator.userAgent;
+  }
+  return Object.keys(headers).length ? headers : undefined;
 }
 
 function sanitizeFilename(filename) {
@@ -93,7 +125,9 @@ function sanitizeFilename(filename) {
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (request.action === "DOWNLOAD_VIDEO") {
     const title = sanitizeFilename(request.title);
-    const download = request.url ? sendToAether(request.url, title ? title + ".mp4" : null) : Promise.resolve(false);
+    const download = request.url
+      ? sendToAether(request.url, title ? title + ".mp4" : null, undefined, undefined, { referrer: sender?.tab?.url })
+      : Promise.resolve(false);
     download.then((success) => sendResponse({ success }), () => sendResponse({ success: false }));
     return true;
   } else if (request.action === "CHECK_ENGINE_STATUS") {
@@ -105,21 +139,26 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 /**
  * Envía la petición de descarga al motor local Aether probando puertos automáticamente.
  */
-async function sendToAether(url, filename = null, threads = DEFAULT_CONFIG.threads, ports) {
+async function sendToAether(url, filename = null, threads = DEFAULT_CONFIG.threads, ports, options = {}) {
   if (!ports) {
     const cfg = await getStoredConfig();
     ports = [cfg.primaryPort, cfg.fallbackPort].filter(Boolean);
   }
 
+  const headers = await buildRequestHeaders(url, options?.referrer);
   for (const port of ports) {
+    const localPort = Number(port);
+    if (!Number.isInteger(localPort) || localPort < 1 || localPort > 65535) continue;
     try {
-      const response = await fetch(`http://127.0.0.1:${port}/api/downloads`, {
+      const response = await fetch(`http://127.0.0.1:${localPort}/api/downloads`, {
         method: "POST",
+        redirect: "error",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           url,
           threads,
-          filename
+          filename,
+          ...(headers ? { headers } : {})
         })
       });
 

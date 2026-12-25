@@ -20,12 +20,14 @@ Aether es una alternativa de código abierto a gestores de descargas. Está cons
 
 ## Características Principales
 
-* **Segmentación Dinámica Concurrente**: De 1 a 32 conexiones TCP simultáneas. Cuando un hilo termina antes, subdivide automáticamente los segmentos más lentos para aprovechar el ancho de banda, con validación estricta de rangos, comprobación de `ETag` al reanudar y degradación automática a flujo lineal cuando el servidor no soporta `Accept-Ranges` o responde `200 OK`.
-* **Escritura Concurrente Segura y Pausa/Reanudación**: Pre-asignación de espacio y escritura posicional (`os.pwrite` en POSIX, bloqueo de E/S en Windows) con rollback de offset ante errores de disco (`OSError`), persistencia atómica de estado en `.aether.json` y reintentos acotados con backoff frente a fallos HTTP transitorios.
+* **Segmentación Dinámica + `TailRacer`**: De 1 a 32 conexiones TCP simultáneas. Cuando un hilo termina antes, subdivide automáticamente los segmentos más lentos y, si la cola final es pequeña (`≤ 2 MB`), lanza un **`TailRacer` especulativo** para acelerar el último tramo sin riesgo de corrupción. Incluye validación estricta de rangos, comprobación de `ETag` / `Last-Modified` al reanudar y degradación automática a flujo lineal cuando el servidor no soporta `Accept-Ranges` o responde `200 OK`.
+* **`LinkRefresher` Automático y Manual**: Re-resuelve automáticamente enlaces firmados caducados (`HTTP 403`/`410`) validando tamaño, `ETag` y `Last-Modified` antes de continuar, además del botón **Actualizar enlace** en la interfaz para pegar una URL nueva sin perder progreso.
+* **Cola Persistente, Concurrencia, Duplicados y Categorías**: Persistencia atómica en `.aether-queue.json` con respaldo `.bak2` (sin guardar nunca cabeceras privadas como `Cookie`/`Referer`/`User-Agent`), selector de máximo de descargas simultáneas (`1` a `10`), detección de duplicados en 3 niveles (URL, nombre+tamaño, `ETag` fuerte) y clasificación opcional por extensión (`Videos`, `Audio`, `Comprimidos`, `Documentos`, `Programas`, `Imágenes`).
+* **Escritura Concurrente Segura y Resiliencia de Disco**: Pre-asignación de espacio y escritura posicional (`os.pwrite` en POSIX, bloqueo de E/S en Windows) con rollback de offset ante errores de disco (`OSError`), detección específica de **disco lleno (`ENOSPC` / `ERROR_DISK_FULL`)** preservando `.aether.json`, persistencia atómica de estado y reintentos acotados con backoff.
 * **Interfaz Static-Glass de Bajo Consumo**: Diseño oscuro (`#05070e`) con degradados radiales estáticos, bordes biselados y relieve interior sin halos `blur(120px)` ni bucles de animación en reposo, optimizado para ventanas flotantes o media pantalla.
 * **3 Diales de Tema en Vivo**: **Obsidian Glass**, **Cyber Neon** y **OLED Frost**.
-* **Telemetría y Control en Tiempo Real**: Franja compacta de actividad global y sparkline SVG por WebSocket (actualizado cada `500 ms` y pausado automáticamente cuando la pestaña está oculta), barra rápida de descarga desde el estado vacío, detalle expandible inline con banda segmentada por conexión, límite de velocidad en vivo, apertura segura de carpeta nativa y modal accesible de confirmación.
-* **Seguridad Local Endurecida**: Validación de cabecera `Host` contra DNS-rebinding, verificación anti-CSRF (`Origin` y `Sec-Fetch-Site`), exigencia de `Content-Type: application/json`, sanitización de nombres remotos y reservados de Windows, confinamiento estricto de directorios de salida y renderizado DOM sin `innerHTML`.
+* **Telemetría, Control en Tiempo Real y Verificador SHA-256 / MD5**: Franja compacta de actividad global y sparkline SVG por WebSocket (actualizado cada `500 ms` y pausado automáticamente cuando la pestaña está oculta), barra rápida de descarga desde el estado vacío, detalle expandible inline con banda segmentada por conexión, límite de velocidad en vivo, **verificador SHA-256/MD5 integrado**, apertura segura de carpeta nativa y modal accesible de confirmación.
+* **Seguridad Local Endurecida + `OriginMarker`**: Validación de cabecera `Host` contra DNS-rebinding, verificación anti-CSRF (`Origin` y `Sec-Fetch-Site`), exigencia de `Content-Type: application/json`, sanitización de nombres remotos y reservados de Windows, confinamiento estricto de directorios de salida, marca de origen de internet del SO (`Zone.Identifier` en Windows, `com.apple.quarantine` en macOS, `user.xdg.origin.url` en Linux, sin credenciales) y renderizado DOM sin `innerHTML`.
 * **Extensión para Navegadores (Manifest V3)**: Intercepta descargas de Chrome o Brave, agrega accesos en el menú contextual y detecta medios HTML5 para enviarlos al motor local en `http://127.0.0.1:8765`.
 
 ---
@@ -63,7 +65,7 @@ python run.py
 Descarga el ejecutable correspondiente desde la sección de **[Releases](https://github.com/Alejandro11R/aether-accelerator/releases)**:
 * **Linux**: `aether-linux-x64` (`chmod +x aether-linux-x64 && ./aether-linux-x64`)
 * **Windows**: `aether-windows-x64.exe`
-* **macOS**: `aether-macos-x64`
+* **macOS**: `aether-macos-arm64`
 
 ---
 
@@ -92,14 +94,18 @@ windowrulev2 = opacity 0.88 0.88, class:^(AetherAccelerator)$
 
 ## Suite de Pruebas Automatizadas
 
-El proyecto cuenta con **54 pruebas** unitarias, de integración, seguridad local y comportamiento DOM de la interfaz (sin regresiones ni advertencias):
+El proyecto cuenta con **120 pruebas en Python/Node** (unitarias, de integración, seguridad local, extensión MV3 y comportamiento DOM) y **16 pruebas en Rust** (`aether-core`), sin regresiones ni advertencias:
 
 ```bash
 python -W default -m unittest discover -s tests -v
+(cd aether-core && cargo test && cargo clippy --all-targets -- -D warnings)
 ```
 
 Cobertura incluida:
-* `tests/test_engine.py`: segmentación dinámica, limitador de velocidad agregado, pausa/reanudación, cambio de `ETag`, degradación a flujo único, manejo de `OSError` en disco y verificación SHA-256.
+* `tests/test_engine.py`: segmentación dinámica, limitador de velocidad agregado, pausa/reanudación, cambio de `ETag`, degradación a flujo único, manejo de `OSError` en disco, resolvers e integración HTTP.
+* `tests/test_v14_features.py`: `OriginMarker`, `queue_store` atómico con recuperación `.bak2`, categorías automáticas, `ENOSPC`, `TailRacer`, `LinkRefresher` (auto y manual), persistencia de cola sin fuga de cabeceras, concurrencia, duplicados, `/verify`, `/refresh-link` y controles UI v1.4.0.
+* `tests/test_resolvers.py`: resolvers estáticos para Google Drive, Dropbox, GitHub, OneDrive/SharePoint, MediaFire, HuggingFace, Pixeldrain y SourceForge.
+* `tests/test_extension.py`: comportamiento del service worker MV3, handoff de sesión en memoria y consistencia de `PRIVACY_POLICY.md`.
 * `tests/test_security.py`: validación de nombres personalizados/remotos, nombres reservados de Windows y confinamiento de directorios frente a traversal y symlinks.
 * `tests/test_server.py`: middleware contra DNS-rebinding/CSRF, validación `Content-Type`, endpoints REST/WebSocket, apertura segura de carpetas y cierre limpio del servidor.
 * `tests/test_ui_security.py`: pruebas en Node `vm` sobre `ui/index.html` y `ui/app.js` verificando renderizado DOM incremental seguro (cero `innerHTML`), bandas segmentadas, control de límite en vivo, modales accesibles y manejo de errores. *(Requiere `node` en el `PATH`).*
@@ -115,9 +121,13 @@ aether-accelerator/
 │       ├── ci.yml                  # Integración continua en Linux, Windows y macOS
 │       └── release.yml             # Compilación de binarios con PyInstaller al crear tags v*
 ├── core/
-│   ├── engine.py                   # Motor asíncrono, probe(), segmentación dinámica y reanudación
-│   ├── manager.py                  # Gestor de cola de descargas, persistencia y broadcast WS
-│   ├── security.py                 # Sanitización de nombres, validación de rutas y anti-escape
+│   ├── categories.py               # Clasificación automática de descargas por extensión
+│   ├── engine.py                   # Motor asíncrono, TailRacer, LinkRefresher y detección ENOSPC
+│   ├── manager.py                  # Cola persistente, concurrencia, duplicados y checksum SHA-256/MD5
+│   ├── origin_marker.py            # Marca de origen de internet (Zone.Identifier / quarantine / xattr)
+│   ├── queue_store.py              # Persistencia JSON atómica con fsync y respaldo .bak2
+│   ├── resolvers/                  # Resolvers estáticos (Google Drive, Dropbox, GitHub, etc.)
+│   ├── security.py                 # Sanitización de nombres, cabeceras, rutas y anti-escape
 │   └── segment.py                  # Modelo de segmento, rangos de bytes y velocidad en ventana
 ├── server/
 │   └── app.py                      # Servidor aiohttp, middleware de seguridad, API REST y WebSocket
@@ -128,10 +138,13 @@ aether-accelerator/
 ├── extension/                      # Extensión de navegador Manifest V3 (popup, worker y content script)
 ├── tests/
 │   ├── test_engine.py              # Pruebas del motor de descargas e integración HTTP mock
+│   ├── test_extension.py           # Pruebas del service worker MV3 y política de privacidad
+│   ├── test_resolvers.py           # Pruebas de resolvers multi-host
 │   ├── test_security.py            # Pruebas de validación de rutas, nombres y symlinks
 │   ├── test_server.py              # Pruebas del servidor HTTP/WS, CSRF, host check y sistema
-│   └── test_ui_security.py         # Pruebas de seguridad DOM y comportamiento de ui/app.js
-├── aether-core/                    # Prototipo experimental en Rust (no integrado en el runtime actual)
+│   ├── test_ui_security.py         # Pruebas de seguridad DOM y comportamiento de ui/app.js
+│   └── test_v14_features.py        # Pruebas v1.4.0 (TailRacer, LinkRefresher, cola, SHA-256, etc.)
+├── aether-core/                    # CLI independiente en Rust (16 pruebas y 0 warnings de clippy)
 ├── aether                          # Lanzador directo en Unix
 ├── aether.spec                     # Configuración de PyInstaller
 ├── run.py                          # Punto de entrada CLI y lanzador multiplataforma

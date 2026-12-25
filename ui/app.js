@@ -8,13 +8,14 @@ document.addEventListener("DOMContentLoaded", () => {
   const ALLOWED_THEMES = new Set(["obsidian", "cyber", "oled"]);
   const ALLOWED_STATUSES = new Set([
     "initializing",
+    "queued",
     "downloading",
     "paused",
     "completed",
     "error",
   ]);
   const ALLOWED_TOAST_VARIANTS = new Set(["info", "success", "warning", "error"]);
-  const ACTIVE_QUEUE_STATUSES = new Set(["downloading", "initializing", "paused"]);
+  const ACTIVE_QUEUE_STATUSES = new Set(["downloading", "initializing", "queued", "paused"]);
   const SEGMENT_LEGEND = [
     ["active", "Activo"],
     ["completed", "Completado"],
@@ -78,8 +79,10 @@ document.addEventListener("DOMContentLoaded", () => {
   const downloadsListEl = document.getElementById("downloads-list");
   const queueFilterButtons = document.querySelectorAll(".queue-filter");
   const queueFilterEmptyEl = document.getElementById("queue-filter-empty");
+  const selectMaxConcurrent = document.getElementById("select-max-concurrent");
   const btnClearCompleted = document.getElementById("btn-clear-completed");
   const toastContainerEl = document.getElementById("toast-container");
+  let currentMaxConcurrent = 3;
 
   // Sparkline
   const sparklineLine = document.getElementById("sparkline-line");
@@ -314,9 +317,19 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function formatTaskEtaText(task, safeStatus) {
     if (safeStatus === "completed") return "Completado";
+    if (safeStatus === "queued") return "En cola";
     if (safeStatus === "paused") return "Pausado";
     if (safeStatus === "error") return "Error";
     return formatEta(task.eta_seconds);
+  }
+
+  function syncMaxConcurrentSelect(value) {
+    const parsed = parseInt(value, 10);
+    if (!Number.isFinite(parsed) || parsed < 1 || parsed > 10) return;
+    currentMaxConcurrent = parsed;
+    if (selectMaxConcurrent && document.activeElement !== selectMaxConcurrent) {
+      selectMaxConcurrent.value = String(parsed);
+    }
   }
 
   // --- 3. NOTIFICACIONES TOAST ACCESIBLES ---
@@ -462,7 +475,14 @@ document.addEventListener("DOMContentLoaded", () => {
         quickFoldersList = msg.quick_folders;
         refreshQuickFolderSelects();
       }
+      if (msg.max_concurrent != null) {
+        syncMaxConcurrentSelect(msg.max_concurrent);
+      }
       renderAll();
+    } else if (msg.type === "system_updated") {
+      if (msg.max_concurrent != null) {
+        syncMaxConcurrentSelect(msg.max_concurrent);
+      }
     } else if (msg.type === "task_added" || msg.type === "task_updated" || msg.type === "task_progress") {
       if (upsertDownloadTask(msg.task)) {
         renderAll();
@@ -579,6 +599,9 @@ document.addEventListener("DOMContentLoaded", () => {
         "No se pudo iniciar la descarga."
       );
       if (result.ok && result.data && result.data.success) {
+        if (result.data.duplicate_of) {
+          showToast("Aviso: ya existe una descarga similar en la cola.", "warning");
+        }
         if (typeof onSuccess === "function") onSuccess(result.data);
       } else {
         showToast(result.error || "No se pudo iniciar la descarga.", "error");
@@ -975,6 +998,13 @@ document.addEventListener("DOMContentLoaded", () => {
     copyUrlBtn.setAttribute("data-action", "copy-url");
     copyUrlBtn.textContent = "Copiar enlace";
 
+    const toggleRefreshBtn = document.createElement("button");
+    toggleRefreshBtn.type = "button";
+    toggleRefreshBtn.className = "btn-secondary row-refresh-toggle";
+    toggleRefreshBtn.setAttribute("data-action", "toggle-refresh-link");
+    toggleRefreshBtn.textContent = "Actualizar enlace";
+    setElementVisible(toggleRefreshBtn, false);
+
     const limitGroup = document.createElement("div");
     limitGroup.className = "row-limit-group";
     const limitLabel = document.createElement("label");
@@ -994,8 +1024,60 @@ document.addEventListener("DOMContentLoaded", () => {
 
     drawerToolbar.appendChild(drawerUrl);
     drawerActions.appendChild(copyUrlBtn);
+    drawerActions.appendChild(toggleRefreshBtn);
     drawerActions.appendChild(limitGroup);
     drawerToolbar.appendChild(drawerActions);
+
+    // Sección inline para actualizar enlace caducado (pausado/error)
+    const refreshBox = document.createElement("div");
+    refreshBox.className = "row-refresh-box";
+    setElementVisible(refreshBox, false);
+
+    const refreshInput = document.createElement("input");
+    refreshInput.type = "url";
+    refreshInput.className = "row-refresh-input";
+    refreshInput.placeholder = "https://nuevo-enlace-firmado.com/archivo";
+    refreshInput.setAttribute("aria-label", "Nuevo enlace de descarga");
+
+    const refreshSubmitBtn = document.createElement("button");
+    refreshSubmitBtn.type = "button";
+    refreshSubmitBtn.className = "btn-primary row-refresh-submit";
+    refreshSubmitBtn.setAttribute("data-action", "submit-refresh-link");
+    refreshSubmitBtn.textContent = "Reanudar";
+
+    refreshBox.appendChild(refreshInput);
+    refreshBox.appendChild(refreshSubmitBtn);
+
+    // Sección inline para verificar checksum SHA-256 / MD5 (completadas)
+    const checksumBox = document.createElement("div");
+    checksumBox.className = "row-checksum-box";
+    setElementVisible(checksumBox, false);
+
+    const checksumRow = document.createElement("div");
+    checksumRow.className = "row-checksum-controls";
+
+    const checksumInput = document.createElement("input");
+    checksumInput.type = "text";
+    checksumInput.className = "row-checksum-input font-mono";
+    checksumInput.placeholder = "Pegar SHA-256 o MD5 esperado (opcional)";
+    checksumInput.setAttribute("aria-label", "Hash esperado SHA-256 o MD5");
+
+    const checksumBtn = document.createElement("button");
+    checksumBtn.type = "button";
+    checksumBtn.className = "btn-secondary row-checksum-btn";
+    checksumBtn.setAttribute("data-action", "verify-checksum");
+    checksumBtn.textContent = "Verificar SHA-256";
+
+    checksumRow.appendChild(checksumInput);
+    checksumRow.appendChild(checksumBtn);
+
+    const checksumResult = document.createElement("div");
+    checksumResult.className = "checksum-result font-mono";
+    checksumResult.setAttribute("role", "status");
+    setElementVisible(checksumResult, false);
+
+    checksumBox.appendChild(checksumRow);
+    checksumBox.appendChild(checksumResult);
 
     const bandHeader = document.createElement("div");
     bandHeader.className = "segment-band-header";
@@ -1040,6 +1122,8 @@ document.addEventListener("DOMContentLoaded", () => {
     rangesDetails.appendChild(rangesList);
 
     drawer.appendChild(drawerToolbar);
+    drawer.appendChild(refreshBox);
+    drawer.appendChild(checksumBox);
     drawer.appendChild(bandHeader);
     drawer.appendChild(segmentBand);
     drawer.appendChild(segmentLegend);
@@ -1071,6 +1155,16 @@ document.addEventListener("DOMContentLoaded", () => {
       drawer,
       drawerUrl,
       copyUrlBtn,
+      toggleRefreshBtn,
+      refreshBox,
+      refreshInput,
+      refreshSubmitBtn,
+      refreshOpen: false,
+      checksumBox,
+      checksumInput,
+      checksumBtn,
+      checksumResult,
+      lastChecksumStatus: null,
       limitSelect,
       customLimitOption: null,
       segmentMeta,
@@ -1164,6 +1258,94 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     });
 
+    toggleRefreshBtn.addEventListener("click", () => {
+      refs.refreshOpen = !refs.refreshOpen;
+      setElementVisible(refreshBox, refs.refreshOpen);
+      if (refs.refreshOpen && !refreshInput.value && typeof refs.lastTask.url === "string") {
+        refreshInput.value = refs.lastTask.url;
+      }
+      if (refs.refreshOpen && typeof refreshInput.focus === "function") {
+        refreshInput.focus();
+      }
+    });
+
+    refreshSubmitBtn.addEventListener("click", async () => {
+      const nextUrl = (refreshInput.value || "").trim();
+      if (!/^https?:\/\//.test(nextUrl)) {
+        showToast("Introduce una URL HTTP o HTTPS válida.", "warning");
+        return;
+      }
+      refreshSubmitBtn.disabled = true;
+      try {
+        const result = await apiRequest(
+          `/api/downloads/${encodeURIComponent(refs.taskId)}/refresh-link`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ url: nextUrl }),
+          },
+          "No se pudo actualizar el enlace de descarga."
+        );
+        if (!result.ok) {
+          showToast(result.error, "error");
+        } else {
+          refs.refreshOpen = false;
+          setElementVisible(refreshBox, false);
+          showToast("Enlace actualizado. Reanudando descarga.", "success");
+        }
+      } catch (err) {
+        showToast("Error al actualizar enlace: " + err.message, "error");
+      } finally {
+        refreshSubmitBtn.disabled = false;
+      }
+    });
+
+    checksumBtn.addEventListener("click", async () => {
+      const expected = (checksumInput.value || "").trim();
+      checksumBtn.disabled = true;
+      try {
+        const result = await apiRequest(
+          `/api/downloads/${encodeURIComponent(refs.taskId)}/verify`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ expected }),
+          },
+          "No se pudo verificar la integridad del archivo."
+        );
+        if (!result.ok) {
+          refs.lastChecksumStatus = "mismatch";
+          checksumResult.className = "checksum-result font-mono mismatch";
+          checksumResult.textContent = result.error;
+          setElementVisible(checksumResult, true);
+          showToast(result.error, "error");
+          return;
+        }
+        const algoLabel = String(result.data.algorithm || "sha256").toUpperCase();
+        const actualHash = String(result.data.actual || "");
+        if (result.data.matches === true) {
+          refs.lastChecksumStatus = "match";
+          checksumResult.className = "checksum-result font-mono match";
+          checksumResult.textContent = `✔ Coincide (${algoLabel}): ${actualHash}`;
+          showToast(`${algoLabel} verificado correctamente.`, "success");
+        } else if (result.data.matches === false) {
+          refs.lastChecksumStatus = "mismatch";
+          checksumResult.className = "checksum-result font-mono mismatch";
+          checksumResult.textContent = `✕ No coincide (${algoLabel}): ${actualHash}`;
+          showToast(`El hash ${algoLabel} no coincide.`, "error");
+        } else {
+          refs.lastChecksumStatus = "computed";
+          checksumResult.className = "checksum-result font-mono";
+          checksumResult.textContent = `${algoLabel}: ${actualHash}`;
+        }
+        setElementVisible(checksumResult, true);
+      } catch (err) {
+        showToast("Error al verificar checksum: " + err.message, "error");
+      } finally {
+        checksumBtn.disabled = false;
+      }
+    });
+
     updateTaskRow(refs, task);
     return refs;
   }
@@ -1234,6 +1416,21 @@ document.addEventListener("DOMContentLoaded", () => {
     const url = typeof task.url === "string" ? task.url : "";
     if (refs.drawerUrl.textContent !== url) refs.drawerUrl.textContent = url;
     refs.copyUrlBtn.disabled = !url;
+
+    const canRefreshLink = safeStatus === "paused" || safeStatus === "error";
+    setElementVisible(refs.toggleRefreshBtn, canRefreshLink);
+    if (!canRefreshLink) {
+      refs.refreshOpen = false;
+      setElementVisible(refs.refreshBox, false);
+    }
+
+    const canVerify = safeStatus === "completed";
+    setElementVisible(refs.checksumBox, canVerify);
+    if (canVerify && !refs.lastChecksumStatus && typeof task.sha256 === "string" && task.sha256) {
+      refs.checksumResult.className = "checksum-result font-mono";
+      refs.checksumResult.textContent = `SHA256: ${task.sha256}`;
+      setElementVisible(refs.checksumResult, true);
+    }
 
     const taskLimit = Math.max(0, Number(task.speed_limit_bps) || 0);
     if (document.activeElement !== refs.limitSelect) {
@@ -1308,6 +1505,34 @@ document.addEventListener("DOMContentLoaded", () => {
       syncQueueControls();
     });
   });
+
+  if (selectMaxConcurrent) {
+    selectMaxConcurrent.addEventListener("change", async () => {
+      const parsed = parseInt(selectMaxConcurrent.value, 10);
+      const nextVal = Number.isFinite(parsed) && parsed >= 1 && parsed <= 10 ? parsed : 3;
+      try {
+        const result = await apiRequest(
+          "/api/system/config",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ max_concurrent: nextVal }),
+          },
+          "No se pudo actualizar el límite de descargas simultáneas."
+        );
+        if (!result.ok) {
+          showToast(result.error, "error");
+          selectMaxConcurrent.value = String(currentMaxConcurrent);
+        } else {
+          currentMaxConcurrent = Number(result.data.max_concurrent) || nextVal;
+          showToast(`Máximo de descargas simultáneas: ${currentMaxConcurrent}.`, "success");
+        }
+      } catch (err) {
+        showToast("Error al actualizar configuración: " + err.message, "error");
+        selectMaxConcurrent.value = String(currentMaxConcurrent);
+      }
+    });
+  }
 
   function renderAll() {
     updateMetrics();

@@ -29,7 +29,7 @@
         </div>
         <div class="brand-text">
           <h1>AETHER</h1>
-          <span class="badge-tag">DYNAMIC ACCELERATOR v1.3</span>
+          <span class="badge-tag">DYNAMIC ACCELERATOR v1.4</span>
         </div>
       </div>
 
@@ -115,6 +115,16 @@
             <button type="button" class="queue-filter" data-filter="active" aria-pressed="false">Activas</button>
             <button type="button" class="queue-filter" data-filter="completed" aria-pressed="false">Completadas</button>
             <button type="button" class="queue-filter" data-filter="error" aria-pressed="false">Error</button>
+          </div>
+          <div class="queue-concurrency-group">
+            <label for="select-max-concurrent">Máx. simultáneas:</label>
+            <select id="select-max-concurrent" class="row-limit-select" aria-label="Máximo de descargas simultáneas">
+              <option value="1">1</option>
+              <option value="2">2</option>
+              <option value="3" selected>3</option>
+              <option value="5">5</option>
+              <option value="8">8</option>
+            </select>
           </div>
           <button type="button" class="btn-secondary" id="btn-clear-completed" disabled>Limpiar completadas</button>
         </div>

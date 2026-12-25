@@ -6,7 +6,7 @@ Verificación estricta de límites, validación de ETag, fallback lineal y persi
 
 import os
 import re
-import json
+import errno
 import time
 import asyncio
 import aiohttp
@@ -15,6 +15,8 @@ from typing import Dict, List, Optional, Callable
 from urllib.parse import unquote, urlparse
 from yarl import URL
 
+from core.origin_marker import mark_downloaded_file
+from core.queue_store import atomic_write_json, read_json_with_backup
 from core.resolvers import ResolvedDownload, ResolveError, resolve_html_interstitial, resolve_url
 from core.resolvers.base import read_interstitial
 from core.resolvers.google_drive import DRIVE_HOSTS
@@ -27,6 +29,8 @@ from core.security import (
 )
 
 MIN_SPLIT_CHUNK = 2 * 1024 * 1024  # 2MB mínimo para dividir un segmento
+TAIL_RACE_MAX_BYTES = MIN_SPLIT_CHUNK
+TAIL_RACE_GRACE_SECONDS = 1.5
 BUFFER_SIZE = 64 * 1024            # 64KB por paquete de lectura
 MAX_RETRIES = 5
 PERMANENT_HTTP_ERRORS = frozenset({400, 401, 403, 404, 405, 410, 416})
@@ -35,8 +39,29 @@ DEFAULT_USER_AGENT = (
     "Chrome/126.0.0.0 Safari/537.36 Aether/1.0"
 )
 INTERSTITIAL_ERROR = "El servidor devolvió una página HTML en lugar del archivo"
+OUT_OF_SPACE_ERROR = "Espacio insuficiente en disco. Libera espacio y reanuda la descarga sin perder progreso."
+_OUT_OF_SPACE_MARKERS = ("enospc", "no space left on device", "not enough space on the disk")
 _DISPOSITION_PARAM = re.compile(r';\s*([^\s;=]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^;]*))')
 _UTF8_FILENAME = re.compile(r"^utf-8'[^']*'(.+)$", re.IGNORECASE)
+
+
+def is_out_of_space_error(exc: Optional[BaseException]) -> bool:
+    """Detecta errores de disco lleno (ENOSPC / ERROR_DISK_FULL) en la cadena de excepciones."""
+    seen = set()
+    current = exc
+    depth = 0
+    while current is not None and id(current) not in seen and depth < 16:
+        seen.add(id(current))
+        depth += 1
+        if getattr(current, "errno", None) == errno.ENOSPC:
+            return True
+        if getattr(current, "winerror", None) in (39, 112):
+            return True
+        msg = str(current).lower()
+        if any(marker in msg for marker in _OUT_OF_SPACE_MARKERS):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
 
 
 def _content_disposition_filename(content_disposition: str) -> Optional[str]:
@@ -104,6 +129,10 @@ class DownloadTask:
         on_update: Optional[Callable] = None,
         retry_base_delay: float = 0.5,
         request_headers: Optional[Dict[str, str]] = None,
+        tail_race_enabled: bool = True,
+        tail_race_grace: float = TAIL_RACE_GRACE_SECONDS,
+        refresh_min_interval: float = 15.0,
+        mark_origin: bool = True,
     ):
         self.task_id = task_id
         self.url = url
@@ -112,6 +141,10 @@ class DownloadTask:
         self._resolver_headers: Dict[str, str] = {}
         self._resolver_filename: Optional[str] = None
         self._seeded_cookie_hosts = set()
+        self.tail_race_enabled = bool(tail_race_enabled)
+        self.tail_race_grace = max(0.0, float(tail_race_grace))
+        self.refresh_min_interval = max(0.0, float(refresh_min_interval))
+        self.mark_origin = bool(mark_origin)
         self.output_dir = output_dir
         if custom_filename is not None:
             self.custom_filename = validate_custom_filename(custom_filename)
@@ -137,9 +170,12 @@ class DownloadTask:
         self.total_size: int = 0
         self.supports_range: bool = False
         self.etag: Optional[str] = None
+        self.last_modified: Optional[str] = None
+        self.sha256: Optional[str] = None
+        self.created_at: float = time.time()
         self.segments: List[Segment] = []
         
-        self.status = "initializing"  # initializing, downloading, paused, completed, error
+        self.status = "initializing"  # initializing, queued, downloading, paused, completed, error
         self.error_message: Optional[str] = None
         self.speed_bps: float = 0.0
         self.bytes_downloaded: int = 0
@@ -148,6 +184,11 @@ class DownloadTask:
         self.last_sample_bytes: int = 0
         
         self._workers: List[asyncio.Task] = []
+        self._active_racers: Dict[int, asyncio.Task] = {}
+        self._refresh_lock = asyncio.Lock()
+        self._last_refresh_bytes: int = -1
+        self._last_refresh_at: float = 0.0
+        self.refresh_count: int = 0
         self._lock = asyncio.Lock()
         self._io_lock = asyncio.Lock()
         self._stop_event = asyncio.Event()
@@ -328,6 +369,7 @@ class DownloadTask:
             self.supports_range = True
 
         self.etag = resp.headers.get("ETag")
+        self.last_modified = resp.headers.get("Last-Modified")
 
     def _init_segments(self):
         """Inicializa los segmentos iniciales."""
@@ -374,9 +416,20 @@ class DownloadTask:
                 self._file_handle.seek(offset)
                 self._file_handle.write(data)
 
+    def _format_disk_error(self, exc: OSError) -> str:
+        """Devuelve un mensaje claro cuando falta espacio en disco."""
+        if is_out_of_space_error(exc):
+            return OUT_OF_SPACE_ERROR
+        return f"Error de escritura en disco: {exc}"
+
     def _cleanup_meta_files(self) -> None:
-        """Elimina archivos de metadatos (.aether.json y .tmp) si existen."""
-        for path in (self.meta_path, f"{self.meta_path}.tmp"):
+        """Elimina archivos de metadatos (.aether.json, .tmp y .bak1/.bak2) si existen."""
+        for path in (
+            self.meta_path,
+            f"{self.meta_path}.tmp",
+            f"{self.meta_path}.bak1",
+            f"{self.meta_path}.bak2",
+        ):
             if os.path.exists(path):
                 try:
                     os.remove(path)
@@ -393,32 +446,29 @@ class DownloadTask:
             "filename": self.filename,
             "total_size": self.total_size,
             "etag": self.etag,
+            "last_modified": self.last_modified,
             "segments": [s.to_dict() for s in self.segments]
         }
-        tmp_path = f"{self.meta_path}.tmp"
         try:
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(state, f, indent=2)
-                f.flush()
-            os.replace(tmp_path, self.meta_path)
+            atomic_write_json(self.meta_path, state, backup=False)
         except Exception:
-            if os.path.exists(tmp_path):
-                try:
-                    os.remove(tmp_path)
-                except Exception:
-                    pass
+            pass
 
     def _load_state(self) -> bool:
-        """Carga el estado previo si existe para reanudar, validando ETag y restaurando bytes."""
+        """Carga el estado previo si existe para reanudar, validando ETag/Last-Modified y restaurando bytes."""
         if not os.path.exists(self.meta_path) or not os.path.exists(self.output_path):
             return False
+        state = read_json_with_backup(self.meta_path)
+        if not state:
+            return False
         try:
-            with open(self.meta_path, "r", encoding="utf-8") as f:
-                state = json.load(f)
             if state.get("total_size") != self.total_size or state.get("url") != self.url:
                 return False
             saved_etag = state.get("etag")
             if saved_etag and self.etag and saved_etag != self.etag:
+                return False
+            saved_lm = state.get("last_modified")
+            if saved_lm and self.last_modified and saved_lm != self.last_modified:
                 return False
             raw_segments = state.get("segments", [])
             if not raw_segments:
@@ -443,6 +493,134 @@ class DownloadTask:
         except Exception:
             pass
         return False
+
+    def update_source_url(self, new_url: str, headers: Optional[Dict[str, str]] = None) -> None:
+        """Actualiza la URL origen para reanudar un enlace caducado preservando progreso en disco."""
+        self.url = new_url
+        self.resolved_url = new_url
+        self._resolver_headers.clear()
+        self._resolver_filename = None
+        self._seeded_cookie_hosts.clear()
+        self._last_refresh_bytes = -1
+        self._last_refresh_at = 0.0
+        self.error_message = None
+        if headers is not None:
+            self._request_headers = sanitize_request_headers(headers)
+        if os.path.exists(self.meta_path):
+            state = read_json_with_backup(self.meta_path)
+            if state:
+                state["url"] = new_url
+                try:
+                    atomic_write_json(self.meta_path, state, backup=False)
+                except Exception:
+                    pass
+
+    async def _try_auto_refresh_link(
+        self,
+        session: aiohttp.ClientSession,
+        failed_url: str,
+    ) -> bool:
+        """
+        Re-resuelve la URL origen tras un HTTP 403/410 (enlace firmado caducado) y
+        verifica que tamaño, ETag y Last-Modified sigan coincidiendo antes de continuar.
+        """
+        async with self._refresh_lock:
+            if self._stop_event.is_set():
+                return False
+            if self.resolved_url != failed_url:
+                return True
+            if not self.supports_range or self.total_size <= 0:
+                return False
+            now = time.monotonic()
+            if self._last_refresh_bytes >= 0:
+                if (
+                    self.bytes_downloaded <= self._last_refresh_bytes
+                    or now - self._last_refresh_at < self.refresh_min_interval
+                ):
+                    return False
+
+            candidate_url = self.url
+            candidate_headers: Dict[str, str] = {}
+            try:
+                self._seed_session_cookies(session, self.url)
+                resolved = await resolve_url(self.url, session, self._build_request_headers())
+                candidate_url = resolved.url
+                candidate_headers = dict(resolved.extra_headers or {})
+            except Exception:
+                return False
+
+            if candidate_url == failed_url:
+                return False
+
+            timeout = aiohttp.ClientTimeout(total=10)
+            probe_url = candidate_url
+            extra_headers = dict(candidate_headers)
+            valid_resp = None
+
+            try:
+                for can_resolve in (True, False):
+                    req_headers = self._build_request_headers({**extra_headers, "Range": "bytes=0-0"})
+                    async with session.get(
+                        probe_url, headers=req_headers, allow_redirects=True, timeout=timeout
+                    ) as resp:
+                        if resp.status not in (200, 206):
+                            return False
+                        probe_url = str(resp.url)
+                        self._seed_session_cookies(session, probe_url)
+                        if self._is_html_interstitial(resp):
+                            if not can_resolve:
+                                return False
+                            resolved_html = await resolve_html_interstitial(
+                                probe_url, await read_interstitial(resp), session, req_headers
+                            )
+                            if resolved_html is None:
+                                return False
+                            probe_url = resolved_html.url
+                            extra_headers.update(resolved_html.extra_headers or {})
+                            continue
+
+                        accept_ranges = resp.headers.get("Accept-Ranges", "").strip().lower() == "bytes"
+                        if resp.status != 206 and not accept_ranges:
+                            return False
+
+                        cr = resp.headers.get("Content-Range", "")
+                        cr_match = re.search(r'/(\d+)', cr) if cr else None
+                        cl = resp.headers.get("Content-Length")
+                        new_size = (
+                            int(cr_match.group(1))
+                            if cr_match
+                            else (int(cl) if not cr and cl and cl.isdigit() else 0)
+                        )
+                        if new_size != self.total_size:
+                            return False
+
+                        new_etag = resp.headers.get("ETag")
+                        if self.etag and new_etag and self.etag != new_etag:
+                            return False
+                        new_lm = resp.headers.get("Last-Modified")
+                        if self.last_modified and new_lm and self.last_modified != new_lm:
+                            return False
+
+                        valid_resp = (probe_url, extra_headers, new_etag, new_lm)
+                        break
+            except Exception:
+                return False
+
+            if valid_resp is None:
+                return False
+
+            new_url, new_headers, new_etag, new_lm = valid_resp
+            self.resolved_url = new_url
+            if new_headers:
+                self._resolver_headers.update(new_headers)
+            if new_etag:
+                self.etag = new_etag
+            if new_lm:
+                self.last_modified = new_lm
+            self._last_refresh_bytes = self.bytes_downloaded
+            self._last_refresh_at = now
+            self.refresh_count += 1
+            return True
 
     def _set_error_state(self, segment: Optional[Segment], message: str) -> None:
         """Marca fallo fatal en la tarea y detiene los workers activos sin pisar una pausa."""
@@ -566,6 +744,7 @@ class DownloadTask:
         self.last_sample_time = self.start_time
         self.last_sample_bytes = self.bytes_downloaded
         self._workers = []
+        self._active_racers = {}
         self.resolved_url = self.url
         self._resolver_filename = None
         self._resolver_headers.clear()
@@ -607,11 +786,21 @@ class DownloadTask:
                     self.last_sample_bytes = 0
                     self._init_segments()
                     # Pre-asignar tamaño del archivo
-                    with open(self.output_path, "wb") as f:
-                        f.truncate(self.total_size)
+                    try:
+                        with open(self.output_path, "wb") as f:
+                            f.truncate(self.total_size)
+                    except OSError as e:
+                        self.status = "error"
+                        self.error_message = self._format_disk_error(e)
+                        return
 
                 # Abrir archivo para escrituras concurrentes
-                self._file_handle = open(self.output_path, "r+b")
+                try:
+                    self._file_handle = open(self.output_path, "r+b")
+                except OSError as e:
+                    self.status = "error"
+                    self.error_message = self._format_disk_error(e)
+                    return
                 balancer = None
                 speed_sampler = None
 
@@ -632,6 +821,13 @@ class DownloadTask:
 
                     balancer.cancel()
                     await asyncio.gather(balancer, return_exceptions=True)
+
+                    racers = [r for r in self._active_racers.values() if not r.done()]
+                    for racer in racers:
+                        racer.cancel()
+                    if racers:
+                        await asyncio.gather(*racers, return_exceptions=True)
+                    self._active_racers.clear()
 
                     stragglers = [w for w in self._workers if not w.done()]
                     if stragglers:
@@ -655,6 +851,12 @@ class DownloadTask:
                     if balancer is not None and not balancer.done():
                         balancer.cancel()
                         await asyncio.gather(balancer, return_exceptions=True)
+                    racers = [r for r in self._active_racers.values() if not r.done()]
+                    for racer in racers:
+                        racer.cancel()
+                    if racers:
+                        await asyncio.gather(*racers, return_exceptions=True)
+                    self._active_racers.clear()
                     if speed_sampler is not None and not speed_sampler.done():
                         speed_sampler.cancel()
                         await asyncio.gather(speed_sampler, return_exceptions=True)
@@ -700,6 +902,12 @@ class DownloadTask:
                     await asyncio.gather(speed_sampler, return_exceptions=True)
 
         if self.status == "completed":
+            if self.mark_origin:
+                mark_downloaded_file(
+                    self.output_path,
+                    self.url,
+                    self._request_headers.get("Referer"),
+                )
             self._request_headers.clear()
             self._resolver_headers.clear()
 
@@ -730,7 +938,7 @@ class DownloadTask:
                     self._file_handle.truncate(0)
         except OSError as e:
             async with self._lock:
-                self._set_error_state(segment, f"Error de escritura en disco: {e}")
+                self._set_error_state(segment, self._format_disk_error(e))
             return
         self._cleanup_meta_files()
 
@@ -745,7 +953,7 @@ class DownloadTask:
                     await self._write_chunk(offset, chunk)
                 except OSError as e:
                     async with self._lock:
-                        self._set_error_state(segment, f"Error de escritura en disco: {e}")
+                        self._set_error_state(segment, self._format_disk_error(e))
                     return
 
                 async with self._lock:
@@ -776,11 +984,12 @@ class DownloadTask:
                 req_end = segment.end_byte
                 segment.status = "downloading"
 
+            current_url = self.resolved_url
             headers = self._build_request_headers({"Range": f"bytes={req_start}-{req_end}"})
 
             try:
                 async with session.get(
-                    self.resolved_url,
+                    current_url,
                     headers=headers,
                     allow_redirects=True,
                     timeout=aiohttp.ClientTimeout(total=None, sock_read=30),
@@ -799,6 +1008,10 @@ class DownloadTask:
                         async with self._lock:
                             self._set_error_state(segment, "El servidor ignoró Range y devolvió HTTP 200")
                         return
+
+                    if resp.status in (403, 410):
+                        if await self._try_auto_refresh_link(session, current_url):
+                            continue
 
                     if resp.status in PERMANENT_HTTP_ERRORS:
                         async with self._lock:
@@ -853,7 +1066,7 @@ class DownloadTask:
                                 )
                                 if segment.status == "completed":
                                     segment.status = "downloading"
-                                self._set_error_state(segment, f"Error de escritura en disco: {e}")
+                                self._set_error_state(segment, self._format_disk_error(e))
                             return
 
                         await self.rate_limiter.consume(chunk_len)
@@ -903,11 +1116,108 @@ class DownloadTask:
             if self._stop_event.is_set():
                 self._mark_segment_paused(segment)
 
+    async def _tail_race(self, session: aiohttp.ClientSession, segment: Segment) -> None:
+        """
+        Descarga especulativamente en memoria la cola final de un segmento demasiado
+        pequeño para volver a dividirse. El primero que entregue los bytes gana;
+        cualquier fallo del racer se ignora para no afectar al worker principal.
+        """
+        current_task = asyncio.current_task()
+        try:
+            if await self._sleep_or_stop(self.tail_race_grace):
+                return
+            async with self._lock:
+                if (
+                    self._stop_event.is_set()
+                    or not self.supports_range
+                    or segment.status != "downloading"
+                ):
+                    return
+                start = segment.current_byte
+                end = segment.end_byte
+                length = end - start + 1
+                if not (1 <= length <= TAIL_RACE_MAX_BYTES):
+                    return
+
+            headers = self._build_request_headers({"Range": f"bytes={start}-{end}"})
+            buf = bytearray()
+            async with session.get(
+                self.resolved_url,
+                headers=headers,
+                allow_redirects=True,
+                timeout=aiohttp.ClientTimeout(total=None, sock_read=15),
+            ) as resp:
+                if resp.status != 206 or self._is_html_interstitial(resp):
+                    return
+                cl = resp.headers.get("Content-Length")
+                if cl and cl.isdigit() and int(cl) != length:
+                    return
+                while not self._stop_event.is_set():
+                    chunk = await resp.content.read(BUFFER_SIZE)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    if len(buf) > length:
+                        return
+                    async with self._lock:
+                        if segment.current_byte > end or segment.status != "downloading":
+                            return
+
+            if len(buf) != length:
+                return
+
+            async with self._lock:
+                cur = segment.current_byte
+                if (
+                    self._stop_event.is_set()
+                    or cur > segment.end_byte
+                    or cur < start
+                ):
+                    return
+                slice_start = cur - start
+                slice_end = min(end, segment.end_byte) - start + 1
+                data = bytes(buf[slice_start:slice_end])
+                if not data:
+                    return
+                offset = cur
+                chunk_len = len(data)
+                segment.update_progress(chunk_len)
+                self.bytes_downloaded += chunk_len
+
+            try:
+                await self._write_chunk(offset, data)
+            except OSError as e:
+                async with self._lock:
+                    segment.current_byte = max(
+                        segment.start_byte,
+                        segment.current_byte - chunk_len,
+                    )
+                    segment.bytes_downloaded = max(
+                        0,
+                        segment.bytes_downloaded - chunk_len,
+                    )
+                    self.bytes_downloaded = max(
+                        0,
+                        self.bytes_downloaded - chunk_len,
+                    )
+                    if segment.status == "completed":
+                        segment.status = "downloading"
+                    self._set_error_state(segment, self._format_disk_error(e))
+                return
+
+            await self.rate_limiter.consume(chunk_len)
+        except (asyncio.CancelledError, Exception):
+            return
+        finally:
+            if self._active_racers.get(segment.id) is current_task:
+                self._active_racers.pop(segment.id, None)
+
     async def _dynamic_balancer(self, session: aiohttp.ClientSession):
         """
         Algoritmo de balanceo dinámico de IDM / XDM:
         Si un worker termina temprano y otro segmento tiene muchos bytes pendientes,
         divide el segmento activo por la mitad y reasigna el hilo libre.
+        Si la cola restante es pequeña (<= TAIL_RACE_MAX_BYTES), lanza un TailRacer.
         """
         while not self._stop_event.is_set():
             await asyncio.sleep(1.0)
@@ -917,10 +1227,14 @@ class DownloadTask:
                 completed = [s for s in self.segments if s.status == "completed"]
                 active = [s for s in self.segments if s.status == "downloading"]
 
-                if completed and active and len(self.segments) < 32:
+                if completed and active:
                     # Encontrar el segmento con más bytes pendientes
                     largest = max(active, key=lambda s: s.remaining_bytes, default=None)
-                    if largest and largest.remaining_bytes >= MIN_SPLIT_CHUNK:
+                    if (
+                        largest
+                        and largest.remaining_bytes >= MIN_SPLIT_CHUNK
+                        and len(self.segments) < 32
+                    ):
                         # Dividir en dos
                         mid = largest.current_byte + (largest.remaining_bytes // 2)
                         new_start = mid + 1
@@ -941,6 +1255,14 @@ class DownloadTask:
                         # Lanzar nuevo worker para la segunda mitad
                         task = asyncio.create_task(self._worker(session, new_seg))
                         self._workers.append(task)
+                    elif (
+                        self.tail_race_enabled
+                        and largest is not None
+                        and 1 <= largest.remaining_bytes <= TAIL_RACE_MAX_BYTES
+                        and largest.id not in self._active_racers
+                    ):
+                        racer = asyncio.create_task(self._tail_race(session, largest))
+                        self._active_racers[largest.id] = racer
 
     async def _single_stream_download(self, session: aiohttp.ClientSession):
         """Descarga lineal en streaming para servidores que no aceptan Range."""
@@ -988,7 +1310,7 @@ class DownloadTask:
                         try:
                             self._file_handle = open(self.output_path, "wb")
                         except OSError as e:
-                            self._set_error_state(seg, f"Error al abrir archivo de salida: {e}")
+                            self._set_error_state(seg, self._format_disk_error(e))
                             return
 
                         try:
@@ -1000,7 +1322,7 @@ class DownloadTask:
                                 try:
                                     self._file_handle.write(chunk)
                                 except OSError as e:
-                                    self._set_error_state(seg, f"Error de escritura en disco: {e}")
+                                    self._set_error_state(seg, self._format_disk_error(e))
                                     return
                                 self._advance_linear_segment(seg, chunk_len, self.total_size)
                                 await self.rate_limiter.consume(chunk_len)
@@ -1086,6 +1408,12 @@ class DownloadTask:
         if self.status == "completed":
             return
         self._stop_event.set()
+        racers = [r for r in self._active_racers.values() if not r.done()]
+        for racer in racers:
+            racer.cancel()
+        if racers:
+            await asyncio.gather(*racers, return_exceptions=True)
+        self._active_racers.clear()
         while True:
             pending = [w for w in self._workers if not w.done()]
             if not pending:
@@ -1110,6 +1438,7 @@ class DownloadTask:
             "id": self.task_id,
             "url": self.url,
             "filename": self.filename,
+            "output_dir": self.output_dir,
             "output_path": self.output_path,
             "total_size": self.total_size,
             "bytes_downloaded": self.bytes_downloaded,
@@ -1121,5 +1450,6 @@ class DownloadTask:
             "supports_range": self.supports_range,
             "connections": len(self.segments),
             "error_message": self.error_message,
+            "sha256": self.sha256,
             "segments": [s.to_dict() for s in self.segments]
         }

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aether-accelerator"
-version = "1.3.0"
+version = "1.4.0"
 authors = [
   { name = "Alejandro11R" }
 ]
@@ -29,3 +29,12 @@ dependencies = [
 
 [project.scripts]
 aether = "run:main"
+
+[tool.setuptools]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+include = ["core*", "server*"]
+
+[tool.setuptools.package-data]
+"*" = ["ui/*"]

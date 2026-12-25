@@ -12,12 +12,14 @@ import threading
 from typing import Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 from aiohttp import web, WSMsgType, WSCloseCode
-from core.manager import QueueManager
+from core.manager import DuplicateDownloadError, QueueManager
 from core.security import sanitize_request_headers, validate_output_dir
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 ALLOWED_EXTENSION_SCHEMES = frozenset({"chrome-extension", "moz-extension"})
 _LIMIT_PATH_RE = re.compile(r"^/api/downloads/[^/]+/limit$")
+_VERIFY_PATH_RE = re.compile(r"^/api/downloads/[^/]+/verify$")
+_REFRESH_PATH_RE = re.compile(r"^/api/downloads/[^/]+/refresh-link$")
 _INT_STR_RE = re.compile(r"^[+-]?\d+$")
 
 MANAGER_KEY = web.AppKey("manager", QueueManager)
@@ -265,7 +267,10 @@ def create_app(
         if request.method == "POST" and (
             request.path == "/api/downloads"
             or request.path == "/api/system/open-folder"
+            or request.path == "/api/system/config"
             or _LIMIT_PATH_RE.match(request.path)
+            or _VERIFY_PATH_RE.match(request.path)
+            or _REFRESH_PATH_RE.match(request.path)
         ):
             if request.content_type != "application/json":
                 return web.json_response(
@@ -329,6 +334,9 @@ def create_app(
             threads = _parse_int_param(body, "threads", 8, min_value=1, max_value=32)
             speed_limit = _parse_int_param(body, "speed_limit_bps", 0, min_value=0)
             headers = sanitize_request_headers(body.get("headers"))
+            auto_categorize = bool(body.get("auto_categorize", False))
+            reject_duplicates = bool(body.get("reject_duplicates", False))
+            dup = manager.find_duplicate(url=url, filename=filename, output_dir=custom_dir)
             task = await manager.add_download(
                 url=url,
                 threads=threads,
@@ -336,11 +344,21 @@ def create_app(
                 output_dir=custom_dir,
                 speed_limit_bps=speed_limit,
                 headers=headers,
+                auto_categorize=auto_categorize,
+                reject_duplicates=reject_duplicates,
+            )
+        except DuplicateDownloadError as e:
+            return web.json_response(
+                {"error": "Descarga duplicada detectada", "duplicate": e.duplicate.to_dict()},
+                status=409,
             )
         except (ValueError, TypeError) as e:
             return web.json_response({"error": str(e)}, status=400)
 
-        return web.json_response({"success": True, "task": task.to_dict()})
+        response_payload = {"success": True, "task": task.to_dict()}
+        if dup is not None and dup.task_id != task.task_id:
+            response_payload["duplicate_of"] = dup.task_id
+        return web.json_response(response_payload)
 
     async def pause_download(request):
         task_id = request.match_info["id"]
@@ -366,6 +384,64 @@ def create_app(
         success = await manager.set_speed_limit(task_id, limit_bps)
         return web.json_response({"success": success})
 
+    async def verify_download(request):
+        task_id = request.match_info["id"]
+        body = await _read_json_dict(request)
+        if body is None:
+            return web.json_response({"error": "Payload JSON inválido"}, status=400)
+        expected = body.get("expected")
+        try:
+            result = await manager.verify_checksum(task_id, expected=expected)
+        except ValueError as e:
+            return web.json_response({"error": str(e)}, status=400)
+        if result is None:
+            return web.json_response({"error": "Descarga no encontrada"}, status=404)
+        return web.json_response({"success": True, **result})
+
+    async def refresh_download_link(request):
+        task_id = request.match_info["id"]
+        body = await _read_json_dict(request)
+        if body is None:
+            return web.json_response({"error": "Payload JSON inválido"}, status=400)
+        raw_url = body.get("url")
+        if not isinstance(raw_url, str):
+            return web.json_response({"error": "URL inválida o no soportada"}, status=400)
+        new_url = raw_url.strip()
+        if not new_url or not (new_url.startswith("http://") or new_url.startswith("https://")):
+            return web.json_response({"error": "URL inválida o no soportada"}, status=400)
+        try:
+            parsed_url = urlparse(new_url)
+        except ValueError:
+            return web.json_response({"error": "URL inválida o no soportada"}, status=400)
+        if not parsed_url.netloc:
+            return web.json_response({"error": "URL inválida o no soportada"}, status=400)
+        try:
+            raw_headers = body.get("headers")
+            headers = sanitize_request_headers(raw_headers) if raw_headers is not None else None
+            task_dict = await manager.refresh_link(task_id, new_url, headers=headers)
+        except (ValueError, TypeError) as e:
+            return web.json_response({"error": str(e)}, status=400)
+        if task_dict is None:
+            return web.json_response({"error": "Descarga no encontrada"}, status=404)
+        return web.json_response({"success": True, "task": task_dict})
+
+    async def update_system_config(request):
+        body = await _read_json_dict(request)
+        if body is None:
+            return web.json_response({"error": "Payload JSON inválido"}, status=400)
+        try:
+            max_concurrent = _parse_int_param(
+                body,
+                "max_concurrent",
+                manager.max_concurrent,
+                min_value=1,
+                max_value=10,
+            )
+            applied = await manager.set_max_concurrent(max_concurrent)
+        except (ValueError, TypeError) as e:
+            return web.json_response({"error": str(e)}, status=400)
+        return web.json_response({"success": True, "max_concurrent": applied})
+
     async def delete_download(request):
         task_id = request.match_info["id"]
         delete_file = request.query.get("delete_file", "false").lower() == "true"
@@ -386,6 +462,7 @@ def create_app(
             "download_dir": manager.download_dir,
             "platform": _get_platform_key(),
             "quick_folders": _get_quick_folders(manager.download_dir),
+            "max_concurrent": manager.max_concurrent,
         })
 
     async def open_folder(request):
@@ -426,6 +503,7 @@ def create_app(
             "download_dir": manager.download_dir,
             "platform": _get_platform_key(),
             "quick_folders": _get_quick_folders(manager.download_dir),
+            "max_concurrent": manager.max_concurrent,
         })
 
         try:
@@ -464,8 +542,11 @@ def create_app(
     app.router.add_post("/api/downloads/{id}/pause", pause_download)
     app.router.add_post("/api/downloads/{id}/resume", resume_download)
     app.router.add_post("/api/downloads/{id}/limit", set_limit)
+    app.router.add_post("/api/downloads/{id}/verify", verify_download)
+    app.router.add_post("/api/downloads/{id}/refresh-link", refresh_download_link)
     app.router.add_delete("/api/downloads/{id}", delete_download)
     app.router.add_get("/api/system", get_system_info)
+    app.router.add_post("/api/system/config", update_system_config)
     app.router.add_post("/api/system/open-folder", open_folder)
     app.router.add_get("/ws", websocket_handler)
 

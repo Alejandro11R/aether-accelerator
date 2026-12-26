@@ -9,6 +9,7 @@
 [![Python 3.9+](https://img.shields.io/badge/python-3.9+-00f2fe.svg)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20macOS-f43f5e.svg)](#plataformas-soportadas)
 [![Hyprland Ready](https://img.shields.io/badge/Wayland-Hyprland%20Ready-00f2fe.svg)](#configuración-en-hyprland-linux)
+[![Website](https://img.shields.io/badge/Website-GitHub%20Pages-4facfe.svg)](https://alejandro11r.github.io/aether-accelerator/)
 
 <br/>
 
@@ -131,6 +132,7 @@ aether-accelerator/
 │   └── segment.py                  # Modelo de segmento, rangos de bytes y velocidad en ventana
 ├── server/
 │   └── app.py                      # Servidor aiohttp, middleware de seguridad, API REST y WebSocket
+├── docs/                           # Landing page Static-Glass publicada en GitHub Pages
 ├── ui/
 │   ├── index.html                  # Dashboard Static-Glass (diales de tema, modales y barra rápida)
 │   ├── style.css                   # Sistema visual Static-Glass (Obsidian, Cyber, OLED Frost)

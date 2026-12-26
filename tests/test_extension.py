@@ -640,7 +640,7 @@ assert.equal(subtitle.textContent, "127.0.0.1:8769 (0 activas)");
     def test_manifest_permissions_match_privacy_policy(self):
         manifest = json.loads((EXTENSION / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["manifest_version"], 3)
-        self.assertEqual(manifest["version"], "1.4.0")
+        self.assertEqual(manifest["version"], "1.4.1")
         self.assertIn("alarms", manifest["permissions"])
         self.assertIn("cookies", manifest["permissions"])
         policy = (ROOT / "PRIVACY_POLICY.md").read_text(encoding="utf-8")

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aether-accelerator"
-version = "1.4.0"
+version = "1.4.1"
 authors = [
   { name = "Alejandro11R" }
 ]
@@ -37,4 +37,4 @@ include-package-data = true
 include = ["core*", "server*"]
 
 [tool.setuptools.package-data]
-"*" = ["ui/*"]
+"*" = ["ui/*", "ui/assets/*"]

@@ -172,6 +172,14 @@ body {
   justify-content: center;
 }
 
+.brand-logo-img {
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  display: block;
+  box-shadow: 0 0 16px var(--accent-glow);
+}
+
 .brand-text {
   display: flex;
   align-items: baseline;

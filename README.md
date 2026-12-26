@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/assets/aether-logo-512.png" width="128" height="128" alt="Aether Download Accelerator logo" />
+
 # AETHER DOWNLOAD ACCELERATOR
 
 **Acelerador de descargas concurrente multiplataforma de alta velocidad con interfaz Static-Glass.**

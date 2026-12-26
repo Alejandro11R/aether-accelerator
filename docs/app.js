@@ -5,28 +5,28 @@
   const RELEASE_API = "https://api.github.com/repos/Alejandro11R/aether-accelerator/releases/latest";
 
   const FALLBACK_RELEASE = {
-    tag: "v1.4.1",
-    url: "https://github.com/Alejandro11R/aether-accelerator/releases/tag/v1.4.1",
+    tag: "v1.5.0",
+    url: "https://github.com/Alejandro11R/aether-accelerator/releases/tag/v1.5.0",
     assets: {
       linux: {
         label: "Linux x64",
         size: "23.9 MB",
-        url: "https://github.com/Alejandro11R/aether-accelerator/releases/download/v1.4.1/aether-linux-x64",
+        url: "https://github.com/Alejandro11R/aether-accelerator/releases/download/v1.5.0/aether-linux-x64",
       },
       windows: {
         label: "Windows x64",
         size: "10.5 MB",
-        url: "https://github.com/Alejandro11R/aether-accelerator/releases/download/v1.4.1/aether-windows-x64.exe",
+        url: "https://github.com/Alejandro11R/aether-accelerator/releases/download/v1.5.0/aether-windows-x64.exe",
       },
       macos: {
         label: "macOS ARM64",
         size: "9.7 MB",
-        url: "https://github.com/Alejandro11R/aether-accelerator/releases/download/v1.4.1/aether-macos-arm64",
+        url: "https://github.com/Alejandro11R/aether-accelerator/releases/download/v1.5.0/aether-macos-arm64",
       },
       extension: {
         label: "Extensión MV3",
         size: "13.4 KB",
-        url: "https://github.com/Alejandro11R/aether-accelerator/releases/download/v1.4.1/aether-extension-v1.4.1.zip",
+        url: "https://github.com/Alejandro11R/aether-accelerator/releases/download/v1.5.0/aether-extension-v1.5.0.zip",
       },
     },
   };

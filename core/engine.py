@@ -15,6 +15,7 @@ from typing import Dict, List, Optional, Callable
 from urllib.parse import unquote, urlparse
 from yarl import URL
 
+from core.categories import categorize_output_dir, classify_filename
 from core.origin_marker import mark_downloaded_file
 from core.queue_store import atomic_write_json, read_json_with_backup
 from core.resolvers import ResolvedDownload, ResolveError, resolve_html_interstitial, resolve_url
@@ -23,6 +24,7 @@ from core.resolvers.google_drive import DRIVE_HOSTS
 from core.segment import Segment
 from core.security import (
     validate_custom_filename,
+    validate_output_dir,
     sanitize_remote_filename,
     sanitize_request_headers,
     ensure_within_directory,
@@ -133,6 +135,7 @@ class DownloadTask:
         tail_race_grace: float = TAIL_RACE_GRACE_SECONDS,
         refresh_min_interval: float = 15.0,
         mark_origin: bool = True,
+        auto_categorize: bool = False,
     ):
         self.task_id = task_id
         self.url = url
@@ -145,6 +148,8 @@ class DownloadTask:
         self.tail_race_grace = max(0.0, float(tail_race_grace))
         self.refresh_min_interval = max(0.0, float(refresh_min_interval))
         self.mark_origin = bool(mark_origin)
+        self.auto_categorize = bool(auto_categorize)
+        self._base_output_dir = output_dir
         self.output_dir = output_dir
         if custom_filename is not None:
             self.custom_filename = validate_custom_filename(custom_filename)
@@ -154,6 +159,7 @@ class DownloadTask:
             self.custom_filename = None
             self.filename = "download.bin"
             self._filename_resolved = False
+        self.category: Optional[str] = classify_filename(self.filename)
 
         self.connections = max(1, min(connections, 32))
         self.speed_limit_bps = speed_limit_bps
@@ -345,6 +351,14 @@ class DownloadTask:
 
             fallback = f"download_{int(time.time())}.bin"
             self.filename = sanitize_remote_filename(raw_name, fallback=fallback)
+            self.category = classify_filename(self.filename)
+            if self.auto_categorize and self.category:
+                categorized_dir = validate_output_dir(
+                    categorize_output_dir(self._base_output_dir, self.filename),
+                    self._base_output_dir,
+                )
+                os.makedirs(categorized_dir, exist_ok=True)
+                self.output_dir = categorized_dir
             self.output_path = ensure_within_directory(
                 self.output_dir,
                 os.path.join(self.output_dir, self.filename),
@@ -1451,5 +1465,7 @@ class DownloadTask:
             "connections": len(self.segments),
             "error_message": self.error_message,
             "sha256": self.sha256,
+            "category": self.category,
+            "auto_categorize": self.auto_categorize,
             "segments": [s.to_dict() for s in self.segments]
         }

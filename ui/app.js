@@ -52,7 +52,10 @@ document.addEventListener("DOMContentLoaded", () => {
   const rowMap = new Map();
   const expandedTaskIds = new Set();
   let queueFilter = "all";
+  let searchQuery = "";
   let clearingCompleted = false;
+  let bulkActionRunning = false;
+  let modalMode = "single";
   let pendingDeleteTaskId = null;
   let quickFoldersList = [];
   let wsConnected = false;
@@ -79,6 +82,9 @@ document.addEventListener("DOMContentLoaded", () => {
   const downloadsListEl = document.getElementById("downloads-list");
   const queueFilterButtons = document.querySelectorAll(".queue-filter");
   const queueFilterEmptyEl = document.getElementById("queue-filter-empty");
+  const inputQueueSearch = document.getElementById("input-queue-search");
+  const btnPauseAll = document.getElementById("btn-pause-all");
+  const btnResumeAll = document.getElementById("btn-resume-all");
   const selectMaxConcurrent = document.getElementById("select-max-concurrent");
   const btnClearCompleted = document.getElementById("btn-clear-completed");
   const toastContainerEl = document.getElementById("toast-container");
@@ -95,12 +101,21 @@ document.addEventListener("DOMContentLoaded", () => {
   const btnCancelModal = document.getElementById("btn-cancel-modal");
   const formNewDownload = document.getElementById("form-new-download");
   const btnSubmitDownload = document.getElementById("btn-submit-download");
+  const btnSubmitDownloadLabel = document.getElementById("btn-submit-download-label");
+  const tabModeSingle = document.getElementById("tab-mode-single");
+  const tabModeBatch = document.getElementById("tab-mode-batch");
+  const panelSingleUrl = document.getElementById("panel-single-url");
+  const panelBatchUrls = document.getElementById("panel-batch-urls");
   const inputUrl = document.getElementById("input-url");
+  const inputBatchUrls = document.getElementById("input-batch-urls");
+  const batchUrlCountEl = document.getElementById("batch-url-count");
+  const btnPasteBatch = document.getElementById("btn-paste-batch");
   const inputFilename = document.getElementById("input-filename");
   const inputDir = document.getElementById("input-dir");
   const quickFolders = document.getElementById("quick-folders");
   const selectThreads = document.getElementById("select-threads");
   const selectSpeedLimit = document.getElementById("select-speed-limit");
+  const checkboxAutoCategorize = document.getElementById("checkbox-auto-categorize");
   const btnPaste = document.getElementById("btn-paste");
 
   // Modal Confirmación de Eliminación
@@ -317,10 +332,135 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function formatTaskEtaText(task, safeStatus) {
     if (safeStatus === "completed") return "Completado";
-    if (safeStatus === "queued") return "En cola";
+    if (safeStatus === "queued") {
+      const pos = Number(task.queue_position);
+      return Number.isFinite(pos) && pos > 0 ? `En cola #${pos}` : "En cola";
+    }
     if (safeStatus === "paused") return "Pausado";
     if (safeStatus === "error") return "Error";
     return formatEta(task.eta_seconds);
+  }
+
+  const CATEGORY_EXT_MAP = {
+    ".mp4": "Videos", ".mkv": "Videos", ".webm": "Videos", ".mov": "Videos",
+    ".avi": "Videos", ".flv": "Videos", ".m4v": "Videos", ".ts": "Videos",
+    ".mp3": "Audio", ".flac": "Audio", ".wav": "Audio", ".ogg": "Audio",
+    ".m4a": "Audio", ".opus": "Audio", ".aac": "Audio",
+    ".zip": "Comprimidos", ".rar": "Comprimidos", ".7z": "Comprimidos",
+    ".tar": "Comprimidos", ".gz": "Comprimidos", ".bz2": "Comprimidos",
+    ".xz": "Comprimidos", ".zst": "Comprimidos",
+    ".pdf": "Documentos", ".doc": "Documentos", ".docx": "Documentos",
+    ".xls": "Documentos", ".xlsx": "Documentos", ".ppt": "Documentos",
+    ".pptx": "Documentos", ".txt": "Documentos", ".epub": "Documentos",
+    ".csv": "Documentos", ".md": "Documentos",
+    ".exe": "Programas", ".msi": "Programas", ".dmg": "Programas",
+    ".pkg": "Programas", ".deb": "Programas", ".rpm": "Programas",
+    ".appimage": "Programas", ".iso": "Programas", ".apk": "Programas",
+    ".png": "Imágenes", ".jpg": "Imágenes", ".jpeg": "Imágenes",
+    ".webp": "Imágenes", ".gif": "Imágenes", ".svg": "Imágenes",
+    ".avif": "Imágenes", ".bmp": "Imágenes",
+  };
+
+  function resolveTaskCategory(task) {
+    if (task && typeof task.category === "string" && task.category.trim()) {
+      return task.category.trim();
+    }
+    const name = task && typeof task.filename === "string" ? task.filename.trim().toLowerCase() : "";
+    if (!name) return "";
+    if (
+      name.endsWith(".tar.gz") ||
+      name.endsWith(".tar.xz") ||
+      name.endsWith(".tar.bz2") ||
+      name.endsWith(".tar.zst")
+    ) {
+      return "Comprimidos";
+    }
+    const dot = name.lastIndexOf(".");
+    if (dot === -1) return "";
+    return CATEGORY_EXT_MAP[name.slice(dot)] || "";
+  }
+
+  function categoryStyleKey(category) {
+    switch (category) {
+      case "Videos": return "cat-video";
+      case "Audio": return "cat-audio";
+      case "Comprimidos": return "cat-archive";
+      case "Documentos": return "cat-document";
+      case "Programas": return "cat-program";
+      case "Imágenes": return "cat-image";
+      default: return "cat-file";
+    }
+  }
+
+  function createCategorySvg(catClass) {
+    switch (catClass) {
+      case "cat-video":
+        return createSvgIcon(18, 18, "none", "currentColor", 1.9, [
+          ["rect", { x: 2, y: 4, width: 20, height: 16, rx: 2 }],
+          ["polygon", { points: "10 9 16 12 10 15 10 9" }],
+        ]);
+      case "cat-audio":
+        return createSvgIcon(18, 18, "none", "currentColor", 1.9, [
+          ["path", { d: "M9 18V5l12-2v13" }],
+          ["circle", { cx: 6, cy: 18, r: 3 }],
+          ["circle", { cx: 18, cy: 16, r: 3 }],
+        ]);
+      case "cat-archive":
+        return createSvgIcon(18, 18, "none", "currentColor", 1.9, [
+          ["path", { d: "M21 8v13H3V8" }],
+          ["path", { d: "M1 3h22v5H1z" }],
+          ["line", { x1: 10, y1: 12, x2: 14, y2: 12 }],
+        ]);
+      case "cat-document":
+        return createSvgIcon(18, 18, "none", "currentColor", 1.9, [
+          ["path", { d: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" }],
+          ["polyline", { points: "14 2 14 8 20 8" }],
+          ["line", { x1: 8, y1: 13, x2: 16, y2: 13 }],
+          ["line", { x1: 8, y1: 17, x2: 13, y2: 17 }],
+        ]);
+      case "cat-program":
+        return createSvgIcon(18, 18, "none", "currentColor", 1.9, [
+          ["rect", { x: 4, y: 4, width: 16, height: 16, rx: 2 }],
+          ["polyline", { points: "9 10 12 12 9 14" }],
+          ["line", { x1: 13, y1: 14, x2: 16, y2: 14 }],
+        ]);
+      case "cat-image":
+        return createSvgIcon(18, 18, "none", "currentColor", 1.9, [
+          ["rect", { x: 3, y: 3, width: 18, height: 18, rx: 2 }],
+          ["circle", { cx: 8.5, cy: 8.5, r: 1.5 }],
+          ["polyline", { points: "21 15 16 10 5 21" }],
+        ]);
+      default:
+        return createSvgIcon(18, 18, "none", "currentColor", 1.9, [
+          ["path", { d: "M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z" }],
+          ["polyline", { points: "13 2 13 9 20 9" }],
+        ]);
+    }
+  }
+
+  function extractBatchUrls(rawText) {
+    if (typeof rawText !== "string" || !rawText.trim()) return [];
+    const lines = rawText.split(/\r?\n/);
+    const result = [];
+    const seen = new Set();
+    for (const raw of lines) {
+      const cleaned = raw.trim();
+      if (!cleaned || !/^https?:\/\/\S+/.test(cleaned)) continue;
+      if (seen.has(cleaned)) continue;
+      seen.add(cleaned);
+      result.push(cleaned);
+    }
+    return result;
+  }
+
+  function syncBatchUrlCount() {
+    if (!batchUrlCountEl || !inputBatchUrls) return;
+    const urls = extractBatchUrls(inputBatchUrls.value || "");
+    const count = urls.length;
+    batchUrlCountEl.textContent =
+      count === 1
+        ? "1 URL válida detectada"
+        : `${count} URLs válidas detectadas`;
   }
 
   function syncMaxConcurrentSelect(value) {
@@ -483,6 +623,11 @@ document.addEventListener("DOMContentLoaded", () => {
       if (msg.max_concurrent != null) {
         syncMaxConcurrentSelect(msg.max_concurrent);
       }
+    } else if (msg.type === "queue_reordered") {
+      if (Array.isArray(msg.downloads)) {
+        downloads = msg.downloads;
+        renderAll();
+      }
     } else if (msg.type === "task_added" || msg.type === "task_updated" || msg.type === "task_progress") {
       if (upsertDownloadTask(msg.task)) {
         renderAll();
@@ -564,6 +709,7 @@ document.addEventListener("DOMContentLoaded", () => {
     speedLimit,
     filename,
     customDir,
+    autoCategorize = false,
     submitBtn,
     onSuccess,
   }) {
@@ -583,18 +729,22 @@ document.addEventListener("DOMContentLoaded", () => {
     if (submitBtn) submitBtn.disabled = true;
 
     try {
+      const payload = {
+        url: trimmedUrl,
+        threads: Number.isFinite(parsedThreads) ? parsedThreads : 8,
+        filename: cleanFilename,
+        dir: cleanDir,
+        speed_limit_bps: Number.isFinite(parsedLimit) && parsedLimit >= 0 ? parsedLimit : 0,
+      };
+      if (autoCategorize) {
+        payload.auto_categorize = true;
+      }
       const result = await apiRequest(
         "/api/downloads",
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            url: trimmedUrl,
-            threads: Number.isFinite(parsedThreads) ? parsedThreads : 8,
-            filename: cleanFilename,
-            dir: cleanDir,
-            speed_limit_bps: Number.isFinite(parsedLimit) && parsedLimit >= 0 ? parsedLimit : 0,
-          }),
+          body: JSON.stringify(payload),
         },
         "No se pudo iniciar la descarga."
       );
@@ -605,6 +755,69 @@ document.addEventListener("DOMContentLoaded", () => {
         if (typeof onSuccess === "function") onSuccess(result.data);
       } else {
         showToast(result.error || "No se pudo iniciar la descarga.", "error");
+      }
+    } catch (err) {
+      showToast("Error al conectar con el servidor: " + err.message, "error");
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  }
+
+  async function submitBatchDownloadRequest({
+    rawUrlsText,
+    threads,
+    speedLimit,
+    customDir,
+    autoCategorize = false,
+    submitBtn,
+    onSuccess,
+  }) {
+    const urls = extractBatchUrls(rawUrlsText);
+    if (urls.length === 0) {
+      showToast("Introduce al menos una URL HTTP o HTTPS válida (una por línea).", "warning");
+      return;
+    }
+
+    const parsedThreads = parseInt(threads, 10);
+    const parsedLimit = parseInt(speedLimit, 10);
+    const cleanDir = (customDir || "").trim();
+
+    if (cleanDir) {
+      localStorage.setItem("aether-dir", cleanDir);
+      if (inputDir) inputDir.value = cleanDir;
+    }
+
+    if (submitBtn) submitBtn.disabled = true;
+
+    try {
+      const result = await apiRequest(
+        "/api/downloads/batch",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            urls,
+            threads: Number.isFinite(parsedThreads) ? parsedThreads : 8,
+            dir: cleanDir,
+            speed_limit_bps: Number.isFinite(parsedLimit) && parsedLimit >= 0 ? parsedLimit : 0,
+            auto_categorize: Boolean(autoCategorize),
+          }),
+        },
+        "No se pudo iniciar el lote de descargas."
+      );
+      if (result.ok && result.data && result.data.success) {
+        const addedCount = Array.isArray(result.data.added) ? result.data.added.length : urls.length;
+        const skippedCount = Array.isArray(result.data.skipped) ? result.data.skipped.length : 0;
+        const skippedNote = skippedCount > 0 ? ` (${skippedCount} omitidas)` : "";
+        showToast(
+          addedCount === 1
+            ? `Se añadió 1 descarga al lote${skippedNote}.`
+            : `Se añadieron ${addedCount} descargas al lote${skippedNote}.`,
+          "success"
+        );
+        if (typeof onSuccess === "function") onSuccess(result.data);
+      } else {
+        showToast(result.error || "No se pudo iniciar el lote de descargas.", "error");
       }
     } catch (err) {
       showToast("Error al conectar con el servidor: " + err.message, "error");
@@ -898,6 +1111,10 @@ document.addEventListener("DOMContentLoaded", () => {
     const summary = document.createElement("div");
     summary.className = "item-summary";
 
+    const fileIconEl = document.createElement("div");
+    fileIconEl.className = "item-file-icon cat-file";
+    fileIconEl.setAttribute("aria-hidden", "true");
+
     const itemMain = document.createElement("div");
     itemMain.className = "item-main";
 
@@ -943,6 +1160,50 @@ document.addEventListener("DOMContentLoaded", () => {
     const actionsEl = document.createElement("div");
     actionsEl.className = "item-actions";
 
+    const queueOrderGroup = document.createElement("div");
+    queueOrderGroup.className = "row-queue-order";
+    setElementVisible(queueOrderGroup, false);
+
+    const moveUpBtn = document.createElement("button");
+    moveUpBtn.type = "button";
+    moveUpBtn.className = "btn-icon btn-queue-move";
+    moveUpBtn.setAttribute("data-action", "move-up");
+    moveUpBtn.title = "Subir prioridad en la cola";
+    moveUpBtn.setAttribute("aria-label", "Subir prioridad en la cola");
+    moveUpBtn.appendChild(
+      createSvgIcon(13, 13, "none", "currentColor", 2.2, [
+        ["polyline", { points: "18 15 12 9 6 15" }],
+      ])
+    );
+
+    const moveDownBtn = document.createElement("button");
+    moveDownBtn.type = "button";
+    moveDownBtn.className = "btn-icon btn-queue-move";
+    moveDownBtn.setAttribute("data-action", "move-down");
+    moveDownBtn.title = "Bajar prioridad en la cola";
+    moveDownBtn.setAttribute("aria-label", "Bajar prioridad en la cola");
+    moveDownBtn.appendChild(
+      createSvgIcon(13, 13, "none", "currentColor", 2.2, [
+        ["polyline", { points: "6 9 12 15 18 9" }],
+      ])
+    );
+
+    queueOrderGroup.appendChild(moveUpBtn);
+    queueOrderGroup.appendChild(moveDownBtn);
+
+    const openItemFolderBtn = document.createElement("button");
+    openItemFolderBtn.type = "button";
+    openItemFolderBtn.className = "btn-icon btn-open-item-folder";
+    openItemFolderBtn.setAttribute("data-action", "open-item-folder");
+    openItemFolderBtn.title = "Abrir carpeta del archivo";
+    openItemFolderBtn.setAttribute("aria-label", "Abrir carpeta del archivo");
+    openItemFolderBtn.appendChild(
+      createSvgIcon(14, 14, "none", "currentColor", 2, [
+        ["path", { d: "M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" }],
+      ])
+    );
+    setElementVisible(openItemFolderBtn, false);
+
     const pauseBtn = document.createElement("button");
     pauseBtn.type = "button";
     pauseBtn.className = "btn-icon";
@@ -966,9 +1227,12 @@ document.addEventListener("DOMContentLoaded", () => {
     );
 
     actionsEl.appendChild(pauseBtn);
+    actionsEl.appendChild(queueOrderGroup);
+    actionsEl.appendChild(openItemFolderBtn);
     actionsEl.appendChild(detailsBtn);
     actionsEl.appendChild(deleteBtn);
 
+    summary.appendChild(fileIconEl);
     summary.appendChild(itemMain);
     summary.appendChild(actionsEl);
 
@@ -1138,8 +1402,10 @@ document.addEventListener("DOMContentLoaded", () => {
       currentStatus: safeStatusClass(task.status),
       lastFilename: task.filename || "",
       lastPauseIsDownloading: null,
+      lastCategoryKey: null,
       lastTask: task,
       card,
+      fileIconEl,
       filenameEl,
       badgeEl,
       sizeSpan,
@@ -1148,6 +1414,10 @@ document.addEventListener("DOMContentLoaded", () => {
       etaSpan,
       connSpan,
       fillEl,
+      queueOrderGroup,
+      moveUpBtn,
+      moveDownBtn,
+      openItemFolderBtn,
       pauseBtn,
       detailsBtn,
       deleteBtn,
@@ -1177,6 +1447,37 @@ document.addEventListener("DOMContentLoaded", () => {
       rangeItems: [],
       drawerInitialized: false,
     };
+
+    moveUpBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      moveQueuedTask(refs.taskId, "up");
+    });
+
+    moveDownBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      moveQueuedTask(refs.taskId, "down");
+    });
+
+    openItemFolderBtn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const targetDir = (refs.lastTask && refs.lastTask.output_dir) || defaultDownloadDir;
+      try {
+        const result = await apiRequest(
+          "/api/system/open-folder",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ dir: targetDir }),
+          },
+          "No se pudo abrir la carpeta del archivo."
+        );
+        if (!result.ok) {
+          showToast(result.error, "error");
+        }
+      } catch (err) {
+        showToast("Error al abrir la carpeta: " + err.message, "error");
+      }
+    });
 
     pauseBtn.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -1362,6 +1663,16 @@ document.addEventListener("DOMContentLoaded", () => {
     refs.lastTask = task;
 
     refs.card.classList.toggle("expanded", isExpanded);
+    refs.card.classList.toggle("is-active", isDownloading);
+
+    const category = resolveTaskCategory(task);
+    const catKey = categoryStyleKey(category);
+    if (refs.lastCategoryKey !== catKey) {
+      refs.fileIconEl.className = `item-file-icon ${catKey}`;
+      refs.fileIconEl.replaceChildren(createCategorySvg(catKey));
+      refs.fileIconEl.title = category || "Archivo";
+      refs.lastCategoryKey = catKey;
+    }
 
     refs.filenameEl.textContent = task.filename || "Descargando...";
     refs.badgeEl.className = `item-badge badge-${safeStatus}`;
@@ -1376,7 +1687,11 @@ document.addEventListener("DOMContentLoaded", () => {
     refs.etaSpan.textContent = formatTaskEtaText(task, safeStatus);
     refs.connSpan.textContent = `${Number(task.connections) || 0} hilos`;
 
+    refs.fillEl.className = `item-progress-fill fill-${safeStatus}`;
     refs.fillEl.style.width = `${taskProgress}%`;
+
+    setElementVisible(refs.queueOrderGroup, safeStatus === "queued");
+    setElementVisible(refs.openItemFolderBtn, safeStatus === "completed");
 
     if (refs.lastPauseIsDownloading !== isDownloading) {
       refs.pauseBtn.replaceChildren(
@@ -1481,19 +1796,106 @@ document.addEventListener("DOMContentLoaded", () => {
   function syncQueueControls() {
     let hasMatches = false;
     let hasCompleted = false;
+    let hasPausable = false;
+    let hasResumable = false;
+    const query = searchQuery;
+
     for (const { card, lastTask } of rowMap.values()) {
       const status = lastTask.status;
       const matchesFilter = queueFilter === "active"
         ? ACTIVE_QUEUE_STATUSES.has(status)
         : queueFilter === "all" || status === queueFilter;
-      const hidden = !matchesFilter;
+      let matchesSearch = true;
+      if (query) {
+        const haystack = [
+          lastTask.filename || "",
+          lastTask.url || "",
+          resolveTaskCategory(lastTask),
+          status || "",
+        ].join(" ").toLowerCase();
+        matchesSearch = haystack.includes(query);
+      }
+      const visible = matchesFilter && matchesSearch;
+      const hidden = !visible;
       if (card.hidden !== hidden) card.hidden = hidden;
-      hasMatches ||= matchesFilter;
+      hasMatches ||= visible;
       hasCompleted ||= status === "completed";
+      hasPausable ||= (status === "downloading" || status === "initializing" || status === "queued");
+      hasResumable ||= (status === "paused" || status === "error");
     }
-    if (emptyStateCard) emptyStateCard.hidden = queueFilter !== "all";
-    if (queueFilterEmptyEl) queueFilterEmptyEl.hidden = queueFilter === "all" || hasMatches;
+    const isFiltering = queueFilter !== "all" || Boolean(query);
+    if (emptyStateCard) emptyStateCard.hidden = isFiltering;
+    if (queueFilterEmptyEl) queueFilterEmptyEl.hidden = !isFiltering || hasMatches;
     if (btnClearCompleted) btnClearCompleted.disabled = clearingCompleted || !hasCompleted;
+    if (btnPauseAll) btnPauseAll.disabled = bulkActionRunning || !hasPausable;
+    if (btnResumeAll) btnResumeAll.disabled = bulkActionRunning || !hasResumable;
+  }
+
+  if (inputQueueSearch) {
+    inputQueueSearch.addEventListener("input", () => {
+      searchQuery = (inputQueueSearch.value || "").trim().toLowerCase();
+      syncQueueControls();
+    });
+  }
+
+  async function runBulkQueueAction(action) {
+    if (bulkActionRunning) return;
+    bulkActionRunning = true;
+    syncQueueControls();
+    const isPause = action === "pause-all";
+    try {
+      const result = await apiRequest(
+        `/api/downloads/${action}`,
+        { method: "POST" },
+        isPause
+          ? "No se pudieron pausar las descargas."
+          : "No se pudieron reanudar las descargas."
+      );
+      if (!result.ok) {
+        showToast(result.error, "error");
+      } else {
+        const count = Number(result.data && result.data.count) || 0;
+        if (count > 0) {
+          showToast(
+            isPause
+              ? (count === 1 ? "Se pausó 1 descarga." : `Se pausaron ${count} descargas.`)
+              : (count === 1 ? "Se reanudó 1 descarga." : `Se reanudaron ${count} descargas.`),
+            "success"
+          );
+        }
+      }
+    } catch (err) {
+      showToast("Error de conexión con el servidor: " + err.message, "error");
+    } finally {
+      bulkActionRunning = false;
+      syncQueueControls();
+    }
+  }
+
+  async function moveQueuedTask(taskId, direction) {
+    try {
+      const result = await apiRequest(
+        `/api/downloads/${encodeURIComponent(taskId)}/move`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ direction }),
+        },
+        "No se pudo reordenar la cola."
+      );
+      if (!result.ok) {
+        showToast(result.error, "error");
+      }
+    } catch (err) {
+      showToast("Error al reordenar la cola: " + err.message, "error");
+    }
+  }
+
+  if (btnPauseAll) {
+    btnPauseAll.addEventListener("click", () => runBulkQueueAction("pause-all"));
+  }
+  if (btnResumeAll) {
+    btnResumeAll.addEventListener("click", () => runBulkQueueAction("resume-all"));
   }
 
   queueFilterButtons.forEach((button) => {
@@ -1710,12 +2112,95 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
-  // --- 11. MODAL NUEVA DESCARGA ---
-  function openNewModal(pastedUrl = "") {
+  // --- 11. MODAL NUEVA DESCARGA (ÚNICO + LOTE) ---
+  if (checkboxAutoCategorize) {
+    checkboxAutoCategorize.checked = localStorage.getItem("aether-auto-categorize") === "true";
+    checkboxAutoCategorize.addEventListener("change", () => {
+      localStorage.setItem("aether-auto-categorize", checkboxAutoCategorize.checked ? "true" : "false");
+    });
+  }
+
+  function setModalMode(mode) {
+    modalMode = mode === "batch" ? "batch" : "single";
+    const isBatch = modalMode === "batch";
+    if (tabModeSingle) {
+      tabModeSingle.classList.toggle("active", !isBatch);
+      tabModeSingle.setAttribute("aria-selected", String(!isBatch));
+    }
+    if (tabModeBatch) {
+      tabModeBatch.classList.toggle("active", isBatch);
+      tabModeBatch.setAttribute("aria-selected", String(isBatch));
+    }
+    setElementVisible(panelSingleUrl, !isBatch);
+    setElementVisible(panelBatchUrls, isBatch);
+    if (inputUrl) {
+      inputUrl.required = !isBatch;
+      if (isBatch && typeof inputUrl.removeAttribute === "function") {
+        inputUrl.removeAttribute("required");
+      } else if (!isBatch) {
+        inputUrl.setAttribute("required", "");
+      }
+    }
+    if (btnSubmitDownloadLabel) {
+      btnSubmitDownloadLabel.textContent = isBatch ? "Acelerar Lote" : "Acelerar y Descargar";
+    }
+    if (isBatch) {
+      syncBatchUrlCount();
+    }
+  }
+
+  if (tabModeSingle) {
+    tabModeSingle.addEventListener("click", () => {
+      setModalMode("single");
+      inputUrl?.focus();
+    });
+  }
+  if (tabModeBatch) {
+    tabModeBatch.addEventListener("click", () => {
+      setModalMode("batch");
+      inputBatchUrls?.focus();
+    });
+  }
+  if (inputBatchUrls) {
+    inputBatchUrls.addEventListener("input", syncBatchUrlCount);
+  }
+  if (btnPasteBatch && inputBatchUrls) {
+    btnPasteBatch.addEventListener("click", async () => {
+      try {
+        if (!navigator.clipboard || !navigator.clipboard.readText) {
+          showToast("Portapapeles no disponible. Pega manualmente con Ctrl+V.", "warning");
+          return;
+        }
+        const text = await navigator.clipboard.readText();
+        if (text) {
+          const existing = (inputBatchUrls.value || "").trim();
+          inputBatchUrls.value = existing ? `${existing}\n${text.trim()}` : text.trim();
+          syncBatchUrlCount();
+          inputBatchUrls.focus();
+        }
+      } catch (_) {
+        showToast("Por favor permite el acceso al portapapeles o pega con Ctrl+V.", "warning");
+      }
+    });
+  }
+
+  function openNewModal(pastedUrl = "", mode = "single") {
     lastFocusedBeforeModal = document.activeElement || null;
     modalNewDownload?.classList.add("open");
+    setModalMode(mode);
     if (inputDir && !inputDir.value) {
       inputDir.value = localStorage.getItem("aether-dir") || defaultDownloadDir;
+    }
+    if (mode === "batch") {
+      if (pastedUrl && inputBatchUrls) {
+        inputBatchUrls.value = pastedUrl;
+        syncBatchUrlCount();
+      }
+      const focusTarget = pastedUrl && btnSubmitDownload && !btnSubmitDownload.disabled
+        ? btnSubmitDownload
+        : inputBatchUrls;
+      focusTarget?.focus();
+      return;
     }
     if (pastedUrl && inputUrl) inputUrl.value = pastedUrl;
     const focusTarget = pastedUrl && btnSubmitDownload && !btnSubmitDownload.disabled
@@ -1733,13 +2218,22 @@ document.addEventListener("DOMContentLoaded", () => {
 
   if (btnOpenModal) {
     btnOpenModal.addEventListener("click", () => {
-      openNewModal();
+      openNewModal("", "single");
       if (navigator.clipboard && navigator.clipboard.readText && inputUrl) {
         const originalValue = inputUrl.value;
         navigator.clipboard
           .readText()
           .then((text) => {
             const trimmed = text ? text.trim() : "";
+            const batchUrls = extractBatchUrls(trimmed);
+            if (batchUrls.length >= 2 && document.activeElement === inputUrl && inputUrl.value === originalValue) {
+              setModalMode("batch");
+              if (inputBatchUrls) {
+                inputBatchUrls.value = batchUrls.join("\n");
+                syncBatchUrlCount();
+              }
+              return;
+            }
             if (document.activeElement === inputUrl && inputUrl.value === originalValue &&
                 /^https?:\/\//.test(trimmed)) {
               inputUrl.value = trimmed;
@@ -1757,10 +2251,17 @@ document.addEventListener("DOMContentLoaded", () => {
         modalNewDownload?.classList.contains("open") ||
         modalDeleteDownload?.classList.contains("open")) return;
 
-    const url = e.clipboardData?.getData("text").trim();
-    if (!url || !/^https?:\/\//.test(url) || !modalNewDownload || !inputUrl) return;
+    const rawText = e.clipboardData?.getData("text").trim();
+    if (!rawText || !modalNewDownload || !inputUrl) return;
+    const batchUrls = extractBatchUrls(rawText);
+    if (batchUrls.length >= 2 && inputBatchUrls) {
+      e.preventDefault();
+      openNewModal(batchUrls.join("\n"), "batch");
+      return;
+    }
+    if (!/^https?:\/\//.test(rawText)) return;
     e.preventDefault();
-    openNewModal(url);
+    openNewModal(rawText, "single");
   });
 
   if (btnCloseModal) btnCloseModal.addEventListener("click", closeNewModal);
@@ -1777,12 +2278,32 @@ document.addEventListener("DOMContentLoaded", () => {
   if (formNewDownload) {
     formNewDownload.addEventListener("submit", async (e) => {
       e.preventDefault();
+      const autoCategorize = Boolean(checkboxAutoCategorize && checkboxAutoCategorize.checked);
+      if (modalMode === "batch") {
+        await submitBatchDownloadRequest({
+          rawUrlsText: inputBatchUrls ? inputBatchUrls.value : "",
+          threads: selectThreads ? selectThreads.value : "8",
+          speedLimit: selectSpeedLimit ? selectSpeedLimit.value : "0",
+          customDir: inputDir ? inputDir.value : "",
+          autoCategorize,
+          submitBtn: btnSubmitDownload,
+          onSuccess: () => {
+            closeNewModal();
+            if (inputBatchUrls) {
+              inputBatchUrls.value = "";
+              syncBatchUrlCount();
+            }
+          },
+        });
+        return;
+      }
       await submitDownloadRequest({
         url: inputUrl ? inputUrl.value : "",
         threads: selectThreads ? selectThreads.value : "8",
         speedLimit: selectSpeedLimit ? selectSpeedLimit.value : "0",
         filename: inputFilename ? inputFilename.value : "",
         customDir: inputDir ? inputDir.value : "",
+        autoCategorize,
         submitBtn: btnSubmitDownload,
         onSuccess: () => {
           closeNewModal();
@@ -1793,7 +2314,7 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
-  // Hotkeys: Escape para cerrar modales, Ctrl/Cmd+N para abrir nueva descarga
+  // Hotkeys: Escape para cerrar modales o limpiar búsqueda, / para buscar, Ctrl/Cmd+N nueva descarga
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
       if (modalDeleteDownload && modalDeleteDownload.classList.contains("open")) {
@@ -1804,6 +2325,32 @@ document.addEventListener("DOMContentLoaded", () => {
       if (modalNewDownload && modalNewDownload.classList.contains("open")) {
         e.preventDefault();
         closeNewModal();
+        return;
+      }
+      if (inputQueueSearch && document.activeElement === inputQueueSearch && inputQueueSearch.value) {
+        e.preventDefault();
+        inputQueueSearch.value = "";
+        searchQuery = "";
+        syncQueueControls();
+        return;
+      }
+    }
+    if (
+      e.key === "/" &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey &&
+      inputQueueSearch &&
+      !(modalNewDownload && modalNewDownload.classList.contains("open")) &&
+      !(modalDeleteDownload && modalDeleteDownload.classList.contains("open"))
+    ) {
+      const focused = document.activeElement;
+      const inEditable =
+        focused?.isContentEditable ||
+        ["INPUT", "TEXTAREA", "SELECT"].includes(focused?.tagName?.toUpperCase());
+      if (!inEditable) {
+        e.preventDefault();
+        inputQueueSearch.focus();
         return;
       }
     }

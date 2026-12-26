@@ -12,7 +12,7 @@ import uuid
 from typing import Callable, Dict, List, Optional
 from urllib.parse import urlparse
 
-from core.categories import categorize_output_dir
+from core.categories import categorize_output_dir, classify_filename
 from core.engine import DownloadTask
 from core.queue_store import atomic_write_json, read_json_with_backup
 from core.security import (
@@ -26,6 +26,7 @@ _HEX_RE = re.compile(r"^[0-9a-f]+$")
 _HASH_CHUNK_SIZE = 256 * 1024
 _DEFAULT_MAX_CONCURRENT = 3
 _MAX_ALLOWED_CONCURRENT = 10
+_MAX_BATCH_URLS = 100
 
 
 class DuplicateDownloadError(Exception):
@@ -125,6 +126,14 @@ class QueueManager:
         if task_id in self._queue_order:
             self._queue_order.remove(task_id)
 
+    def _task_dict_with_queue(self, task: DownloadTask) -> dict:
+        data = task.to_dict()
+        if task.status == "queued" and task.task_id in self._queue_order:
+            data["queue_position"] = self._queue_order.index(task.task_id) + 1
+        else:
+            data["queue_position"] = None
+        return data
+
     def _save_queue(self) -> None:
         """Persiste metadatos no sensibles de la cola de forma atómica."""
         if not self.persist_queue or not self.state_file:
@@ -152,6 +161,7 @@ class QueueManager:
                 "status": saved_status,
                 "error_message": task.error_message,
                 "sha256": task.sha256,
+                "auto_categorize": task.auto_categorize,
                 "created_at": task.created_at,
             })
         payload = {
@@ -219,12 +229,14 @@ class QueueManager:
                     connections=connections,
                     speed_limit_bps=speed_limit,
                     on_update=self._on_task_update,
+                    auto_categorize=bool(item.get("auto_categorize", False)),
                 )
 
                 raw_filename = item.get("filename")
                 if not safe_custom and isinstance(raw_filename, str) and raw_filename.strip():
                     safe_name = sanitize_remote_filename(raw_filename, fallback=task.filename)
                     task.filename = safe_name
+                    task.category = classify_filename(safe_name)
                     task._filename_resolved = True
                     task.output_path = ensure_within_directory(
                         task.output_dir, os.path.join(task.output_dir, task.filename)
@@ -338,7 +350,7 @@ class QueueManager:
         if started_tasks:
             self._save_queue()
             for task in started_tasks:
-                await self.broadcast({"type": "task_updated", "task": task.to_dict()})
+                await self.broadcast({"type": "task_updated", "task": self._task_dict_with_queue(task)})
 
     async def set_max_concurrent(self, limit: int) -> int:
         self.max_concurrent = max(1, min(int(limit), _MAX_ALLOWED_CONCURRENT))
@@ -387,6 +399,7 @@ class QueueManager:
             speed_limit_bps=speed_limit_bps,
             on_update=self._on_task_update,
             request_headers=headers,
+            auto_categorize=auto_categorize,
         )
         self.tasks[task_id] = task
 
@@ -397,8 +410,73 @@ class QueueManager:
             self._enqueue_task_id(task_id)
 
         self._save_queue()
-        await self.broadcast({"type": "task_added", "task": task.to_dict()})
+        await self.broadcast({"type": "task_added", "task": self._task_dict_with_queue(task)})
         return task
+
+    async def add_batch_downloads(
+        self,
+        urls: List[str],
+        *,
+        threads: int = 8,
+        output_dir: Optional[str] = None,
+        speed_limit_bps: int = 0,
+        headers: Optional[Dict[str, str]] = None,
+        auto_categorize: bool = False,
+        reject_duplicates: bool = False,
+    ) -> dict:
+        if not isinstance(urls, list):
+            raise ValueError("La lista de URLs es inválida")
+        if len(urls) > _MAX_BATCH_URLS:
+            raise ValueError(f"Máximo {_MAX_BATCH_URLS} URLs por lote")
+
+        # Validar directorio una sola vez antes de procesar el lote
+        validate_output_dir(output_dir, self.download_dir)
+
+        added: List[dict] = []
+        skipped: List[dict] = []
+        seen_urls = set()
+
+        for raw_entry in urls:
+            if not isinstance(raw_entry, str):
+                skipped.append({"url": str(raw_entry), "reason": "URL inválida o no soportada"})
+                continue
+            url = raw_entry.strip()
+            if not url:
+                continue
+            if not (url.startswith("http://") or url.startswith("https://")):
+                skipped.append({"url": url, "reason": "URL inválida o no soportada"})
+                continue
+            try:
+                parsed = urlparse(url)
+            except ValueError:
+                skipped.append({"url": url, "reason": "URL inválida o no soportada"})
+                continue
+            if not parsed.netloc:
+                skipped.append({"url": url, "reason": "URL inválida o no soportada"})
+                continue
+            if url in seen_urls:
+                skipped.append({"url": url, "reason": "Duplicada en el lote"})
+                continue
+            seen_urls.add(url)
+
+            try:
+                task = await self.add_download(
+                    url=url,
+                    threads=threads,
+                    filename=None,
+                    output_dir=output_dir,
+                    speed_limit_bps=speed_limit_bps,
+                    headers=headers,
+                    auto_categorize=auto_categorize,
+                    reject_duplicates=reject_duplicates,
+                )
+                added.append(self._task_dict_with_queue(task))
+            except DuplicateDownloadError:
+                skipped.append({"url": url, "reason": "Descarga duplicada"})
+            except (ValueError, TypeError) as e:
+                skipped.append({"url": url, "reason": str(e)})
+
+        return {"added": added, "skipped": skipped}
 
     async def _run_task(self, task: DownloadTask):
         current = asyncio.current_task()
@@ -416,7 +494,7 @@ class QueueManager:
                 self._active_runners.pop(task.task_id, None)
             self._save_queue()
             if task.task_id in self.tasks:
-                await self.broadcast({"type": "task_updated", "task": task.to_dict()})
+                await self.broadcast({"type": "task_updated", "task": self._task_dict_with_queue(task)})
             await self._schedule_queue()
 
     async def _stop_runner(self, task_id: str, cancel_immediately: bool = False) -> None:
@@ -434,13 +512,18 @@ class QueueManager:
             await asyncio.gather(runner, return_exceptions=True)
 
     async def _on_task_update(self, task_dict: dict):
+        if "queue_position" not in task_dict:
+            task_dict = {**task_dict, "queue_position": None}
         await self.broadcast({"type": "task_progress", "task": task_dict})
 
     async def set_speed_limit(self, task_id: str, limit_bps: int) -> bool:
         if task_id in self.tasks:
             self.tasks[task_id].set_speed_limit(limit_bps)
             self._save_queue()
-            await self.broadcast({"type": "task_updated", "task": self.tasks[task_id].to_dict()})
+            await self.broadcast({
+                "type": "task_updated",
+                "task": self._task_dict_with_queue(self.tasks[task_id]),
+            })
             return True
         return False
 
@@ -453,11 +536,11 @@ class QueueManager:
             task.status = "paused"
             task.speed_bps = 0.0
             self._save_queue()
-            await self.broadcast({"type": "task_updated", "task": task.to_dict()})
+            await self.broadcast({"type": "task_updated", "task": self._task_dict_with_queue(task)})
             return True
         await self._stop_task(task_id, task)
         self._save_queue()
-        await self.broadcast({"type": "task_updated", "task": task.to_dict()})
+        await self.broadcast({"type": "task_updated", "task": self._task_dict_with_queue(task)})
         await self._schedule_queue()
         return True
 
@@ -479,8 +562,87 @@ class QueueManager:
             self._enqueue_task_id(task_id)
 
         self._save_queue()
-        await self.broadcast({"type": "task_updated", "task": task.to_dict()})
+        await self.broadcast({"type": "task_updated", "task": self._task_dict_with_queue(task)})
         return True
+
+    async def pause_all(self) -> int:
+        """Pausa todas las descargas activas, inicializando o en cola sin arrancar nuevas."""
+        affected: List[DownloadTask] = []
+
+        # 1. Vaciar la cola primero para evitar que _schedule_queue arranque tareas al pausar activas
+        for task in list(self.tasks.values()):
+            if task.status == "queued":
+                self._dequeue_task_id(task.task_id)
+                task.status = "paused"
+                task.speed_bps = 0.0
+                affected.append(task)
+
+        # 2. Pausar todas las descargas activas / inicializando
+        for task_id, task in list(self.tasks.items()):
+            if task.status in ("downloading", "initializing"):
+                await self._stop_task(task_id, task)
+                affected.append(task)
+
+        if affected:
+            self._save_queue()
+            for task in affected:
+                await self.broadcast({"type": "task_updated", "task": self._task_dict_with_queue(task)})
+
+        return len(affected)
+
+    async def resume_all(self) -> int:
+        """Reanuda todas las descargas pausadas o con error respetando max_concurrent."""
+        affected: List[DownloadTask] = []
+        for task_id, task in list(self.tasks.items()):
+            if task.status not in ("paused", "error"):
+                continue
+            existing = self._active_runners.get(task_id)
+            if existing is not None and not existing.done():
+                continue
+
+            if self._active_count() < self.max_concurrent:
+                task.status = "initializing"
+                self._start_runner(task)
+            else:
+                task.status = "queued"
+                self._enqueue_task_id(task_id)
+            affected.append(task)
+
+        if affected:
+            self._save_queue()
+            for task in affected:
+                await self.broadcast({"type": "task_updated", "task": self._task_dict_with_queue(task)})
+
+        return len(affected)
+
+    async def move_queued(self, task_id: str, direction: str) -> Optional[dict]:
+        """Reordena una descarga en estado queued ('up', 'down' o 'top')."""
+        if direction not in ("up", "down", "top"):
+            raise ValueError("Dirección inválida: usa 'up', 'down' o 'top'")
+        task = self.tasks.get(task_id)
+        if task is None:
+            return None
+        if task.status != "queued" or task_id not in self._queue_order:
+            raise ValueError("Solo se pueden reordenar descargas en cola")
+
+        idx = self._queue_order.index(task_id)
+        if direction == "up" and idx > 0:
+            self._queue_order[idx - 1], self._queue_order[idx] = (
+                self._queue_order[idx],
+                self._queue_order[idx - 1],
+            )
+        elif direction == "down" and idx < len(self._queue_order) - 1:
+            self._queue_order[idx + 1], self._queue_order[idx] = (
+                self._queue_order[idx],
+                self._queue_order[idx + 1],
+            )
+        elif direction == "top" and idx > 0:
+            self._queue_order.pop(idx)
+            self._queue_order.insert(0, task_id)
+
+        self._save_queue()
+        await self.broadcast({"type": "queue_reordered", "downloads": self.get_all()})
+        return self._task_dict_with_queue(task)
 
     async def refresh_link(
         self,
@@ -504,7 +666,7 @@ class QueueManager:
             task.status = "paused"
         self._save_queue()
         await self.resume_download(task_id)
-        return task.to_dict()
+        return self._task_dict_with_queue(task)
 
     async def verify_checksum(
         self,
@@ -527,7 +689,7 @@ class QueueManager:
         if algorithm == "sha256":
             task.sha256 = actual
             self._save_queue()
-            await self.broadcast({"type": "task_updated", "task": task.to_dict()})
+            await self.broadcast({"type": "task_updated", "task": self._task_dict_with_queue(task)})
 
         return {
             "algorithm": algorithm,
@@ -569,8 +731,27 @@ class QueueManager:
         self._save_queue()
 
     def get_all(self) -> List[dict]:
-        return [task.to_dict() for task in self.tasks.values()]
+        queued_ordered = [
+            self.tasks[tid]
+            for tid in self._queue_order
+            if tid in self.tasks and self.tasks[tid].status == "queued"
+        ]
+        queued_seen = {t.task_id for t in queued_ordered}
+        for task in self.tasks.values():
+            if task.status == "queued" and task.task_id not in queued_seen:
+                queued_ordered.append(task)
+                queued_seen.add(task.task_id)
+
+        queued_iter = iter(queued_ordered)
+        ordered_tasks: List[DownloadTask] = []
+        for task in self.tasks.values():
+            if task.status == "queued":
+                ordered_tasks.append(next(queued_iter))
+            else:
+                ordered_tasks.append(task)
+
+        return [self._task_dict_with_queue(task) for task in ordered_tasks]
 
     def get_task(self, task_id: str) -> Optional[dict]:
         task = self.tasks.get(task_id)
-        return task.to_dict() if task else None
+        return self._task_dict_with_queue(task) if task else None

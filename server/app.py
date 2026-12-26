@@ -20,6 +20,7 @@ ALLOWED_EXTENSION_SCHEMES = frozenset({"chrome-extension", "moz-extension"})
 _LIMIT_PATH_RE = re.compile(r"^/api/downloads/[^/]+/limit$")
 _VERIFY_PATH_RE = re.compile(r"^/api/downloads/[^/]+/verify$")
 _REFRESH_PATH_RE = re.compile(r"^/api/downloads/[^/]+/refresh-link$")
+_MOVE_PATH_RE = re.compile(r"^/api/downloads/[^/]+/move$")
 _INT_STR_RE = re.compile(r"^[+-]?\d+$")
 
 MANAGER_KEY = web.AppKey("manager", QueueManager)
@@ -266,11 +267,13 @@ def create_app(
 
         if request.method == "POST" and (
             request.path == "/api/downloads"
+            or request.path == "/api/downloads/batch"
             or request.path == "/api/system/open-folder"
             or request.path == "/api/system/config"
             or _LIMIT_PATH_RE.match(request.path)
             or _VERIFY_PATH_RE.match(request.path)
             or _REFRESH_PATH_RE.match(request.path)
+            or _MOVE_PATH_RE.match(request.path)
         ):
             if request.content_type != "application/json":
                 return web.json_response(
@@ -355,10 +358,80 @@ def create_app(
         except (ValueError, TypeError) as e:
             return web.json_response({"error": str(e)}, status=400)
 
-        response_payload = {"success": True, "task": task.to_dict()}
+        response_payload = {"success": True, "task": manager.get_task(task.task_id) or task.to_dict()}
         if dup is not None and dup.task_id != task.task_id:
             response_payload["duplicate_of"] = dup.task_id
         return web.json_response(response_payload)
+
+    async def add_batch_downloads(request):
+        body = await _read_json_dict(request)
+        if body is None:
+            return web.json_response({"error": "Payload JSON inválido"}, status=400)
+
+        raw_urls = body.get("urls")
+        if not isinstance(raw_urls, list) or len(raw_urls) == 0:
+            return web.json_response({"error": "Debes proporcionar al menos una URL"}, status=400)
+
+        raw_dir = body.get("dir")
+        if raw_dir is not None and not isinstance(raw_dir, str):
+            return web.json_response({"error": "Directorio de destino inválido"}, status=400)
+        custom_dir = raw_dir.strip() or None if raw_dir is not None else None
+
+        try:
+            threads = _parse_int_param(body, "threads", 8, min_value=1, max_value=32)
+            speed_limit = _parse_int_param(body, "speed_limit_bps", 0, min_value=0)
+            headers = sanitize_request_headers(body.get("headers"))
+            auto_categorize = bool(body.get("auto_categorize", False))
+            reject_duplicates = bool(body.get("reject_duplicates", False))
+            result = await manager.add_batch_downloads(
+                raw_urls,
+                threads=threads,
+                output_dir=custom_dir,
+                speed_limit_bps=speed_limit,
+                headers=headers,
+                auto_categorize=auto_categorize,
+                reject_duplicates=reject_duplicates,
+            )
+        except (ValueError, TypeError) as e:
+            return web.json_response({"error": str(e)}, status=400)
+
+        if not result["added"]:
+            return web.json_response(
+                {
+                    "error": "No se encontraron URLs válidas para descargar",
+                    "skipped": result["skipped"],
+                },
+                status=400,
+            )
+
+        return web.json_response({
+            "success": True,
+            "added": result["added"],
+            "skipped": result["skipped"],
+        })
+
+    async def pause_all_downloads(request):
+        count = await manager.pause_all()
+        return web.json_response({"success": True, "count": count})
+
+    async def resume_all_downloads(request):
+        count = await manager.resume_all()
+        return web.json_response({"success": True, "count": count})
+
+    async def move_queued_download(request):
+        task_id = request.match_info["id"]
+        body = await _read_json_dict(request)
+        if body is None:
+            return web.json_response({"error": "Payload JSON inválido"}, status=400)
+        raw_dir = body.get("direction")
+        direction = raw_dir.strip().lower() if isinstance(raw_dir, str) else ""
+        try:
+            task_dict = await manager.move_queued(task_id, direction)
+        except ValueError as e:
+            return web.json_response({"error": str(e)}, status=400)
+        if task_dict is None:
+            return web.json_response({"error": "Descarga no encontrada"}, status=404)
+        return web.json_response({"success": True, "task": task_dict})
 
     async def pause_download(request):
         task_id = request.match_info["id"]
@@ -539,11 +612,15 @@ def create_app(
     # --- Rutas ---
     app.router.add_get("/api/downloads", get_downloads)
     app.router.add_post("/api/downloads", add_download)
+    app.router.add_post("/api/downloads/batch", add_batch_downloads)
+    app.router.add_post("/api/downloads/pause-all", pause_all_downloads)
+    app.router.add_post("/api/downloads/resume-all", resume_all_downloads)
     app.router.add_post("/api/downloads/{id}/pause", pause_download)
     app.router.add_post("/api/downloads/{id}/resume", resume_download)
     app.router.add_post("/api/downloads/{id}/limit", set_limit)
     app.router.add_post("/api/downloads/{id}/verify", verify_download)
     app.router.add_post("/api/downloads/{id}/refresh-link", refresh_download_link)
+    app.router.add_post("/api/downloads/{id}/move", move_queued_download)
     app.router.add_delete("/api/downloads/{id}", delete_download)
     app.router.add_get("/api/system", get_system_info)
     app.router.add_post("/api/system/config", update_system_config)

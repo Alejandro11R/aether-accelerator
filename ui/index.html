@@ -20,7 +20,7 @@
         </div>
         <div class="brand-text">
           <h1>AETHER</h1>
-          <span class="badge-tag">DYNAMIC ACCELERATOR v1.4</span>
+          <span class="badge-tag">DYNAMIC ACCELERATOR v1.5</span>
         </div>
       </div>
 
@@ -97,9 +97,29 @@
     <!-- Lista de Descargas en Primer Plano -->
     <main class="downloads-section">
       <div class="section-header">
-        <h2>Cola de Transferencias</h2>
-        <span class="counter-badge font-mono" id="downloads-count">0</span>
-        <span class="paste-hint"><kbd>Ctrl+V</kbd> para pegar un enlace</span>
+        <div class="section-title-group">
+          <h2>Cola de Transferencias</h2>
+          <span class="counter-badge font-mono" id="downloads-count">0</span>
+          <span class="paste-hint"><kbd>Ctrl+V</kbd> pega 1 o varios enlaces</span>
+        </div>
+        <div class="queue-global-actions">
+          <button type="button" class="btn-secondary btn-compact" id="btn-pause-all" title="Pausar todas las descargas activas y en cola" disabled>Pausar todo</button>
+          <button type="button" class="btn-secondary btn-compact" id="btn-resume-all" title="Reanudar todas las descargas pausadas o con error" disabled>Reanudar todo</button>
+          <button type="button" class="btn-secondary" id="btn-clear-completed" disabled>Limpiar completadas</button>
+        </div>
+      </div>
+
+      <div class="queue-toolbar">
+        <div class="queue-search-wrap">
+          <input
+            type="search"
+            id="input-queue-search"
+            class="queue-search-input"
+            placeholder="Buscar descargas... (/)"
+            aria-label="Buscar descargas"
+            autocomplete="off"
+          />
+        </div>
         <div class="queue-controls">
           <div class="queue-filters" role="group" aria-label="Filtrar descargas">
             <button type="button" class="queue-filter" data-filter="all" aria-pressed="true">Todas</button>
@@ -117,7 +137,6 @@
               <option value="8">8</option>
             </select>
           </div>
-          <button type="button" class="btn-secondary" id="btn-clear-completed" disabled>Limpiar completadas</button>
         </div>
       </div>
 
@@ -147,19 +166,47 @@
       </div>
 
       <form id="form-new-download">
-        <div class="form-group">
-          <label for="input-url">URL de Descarga Directa</label>
-          <div class="input-with-action">
-            <input
-              type="url"
-              id="input-url"
-              placeholder="https://servidor.com/archivo-pesado.iso"
-              required
+        <div class="modal-mode-tabs" role="tablist" aria-label="Modo de descarga">
+          <button type="button" class="mode-tab active" id="tab-mode-single" role="tab" aria-selected="true" aria-controls="panel-single-url">Enlace único</button>
+          <button type="button" class="mode-tab" id="tab-mode-batch" role="tab" aria-selected="false" aria-controls="panel-batch-urls">Lote (múltiples URLs)</button>
+        </div>
+
+        <div id="panel-single-url" role="tabpanel" aria-labelledby="tab-mode-single">
+          <div class="form-group">
+            <label for="input-url">URL de Descarga Directa</label>
+            <div class="input-with-action">
+              <input
+                type="url"
+                id="input-url"
+                placeholder="https://servidor.com/archivo-pesado.iso"
+                required
+                autocomplete="off"
+              />
+              <button type="button" class="btn-secondary" id="btn-paste" title="Pegar del portapapeles">
+                Pegar
+              </button>
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label for="input-filename">Nombre Personalizado (Opcional)</label>
+            <input type="text" id="input-filename" placeholder="Detectar automáticamente" />
+          </div>
+        </div>
+
+        <div id="panel-batch-urls" role="tabpanel" aria-labelledby="tab-mode-batch" hidden>
+          <div class="form-group">
+            <label for="input-batch-urls">Lista de URLs (una por línea)</label>
+            <textarea
+              id="input-batch-urls"
+              rows="5"
+              placeholder="https://servidor.com/archivo-1.zip&#10;https://servidor.com/archivo-2.iso"
               autocomplete="off"
-            />
-            <button type="button" class="btn-secondary" id="btn-paste" title="Pegar del portapapeles">
-              Pegar
-            </button>
+            ></textarea>
+            <div class="batch-meta-row">
+              <span class="batch-url-count font-mono" id="batch-url-count">0 URLs válidas detectadas</span>
+              <button type="button" class="btn-secondary btn-compact" id="btn-paste-batch" title="Pegar lista desde el portapapeles">Pegar lista</button>
+            </div>
           </div>
         </div>
 
@@ -188,11 +235,6 @@
         </div>
 
         <div class="form-group">
-          <label for="input-filename">Nombre Personalizado (Opcional)</label>
-          <input type="text" id="input-filename" placeholder="Detectar automáticamente" />
-        </div>
-
-        <div class="form-group">
           <label for="input-dir">Carpeta de Destino</label>
           <div class="input-with-action">
             <input type="text" id="input-dir" placeholder="Carpeta de destino predeterminada" />
@@ -202,13 +244,18 @@
           </div>
         </div>
 
+        <label class="checkbox-row checkbox-compact" for="checkbox-auto-categorize">
+          <input type="checkbox" id="checkbox-auto-categorize" />
+          <span>Organizar automáticamente en subcarpetas por tipo (Videos, Audio, Comprimidos, Documentos, Programas, Imágenes)</span>
+        </label>
+
         <div class="modal-footer">
           <button type="button" class="btn-ghost" id="btn-cancel-modal">Cancelar</button>
           <button type="submit" class="btn-primary glow-button" id="btn-submit-download">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
               <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
             </svg>
-            Acelerar y Descargar
+            <span id="btn-submit-download-label">Acelerar y Descargar</span>
           </button>
         </div>
       </form>

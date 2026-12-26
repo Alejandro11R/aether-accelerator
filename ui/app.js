@@ -50,6 +50,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   let downloads = [];
   const rowMap = new Map();
+  const previousTaskStatus = new Map();
   const expandedTaskIds = new Set();
   let queueFilter = "all";
   let searchQuery = "";
@@ -76,8 +77,12 @@ document.addEventListener("DOMContentLoaded", () => {
   const totalSpeedUnitEl = document.getElementById("total-speed-unit");
   const totalThreadsEl = document.getElementById("total-threads");
   const activeTasksLabelEl = document.getElementById("active-tasks-label");
+  const sessionStatsTextEl = document.getElementById("session-stats-text");
   const downloadDirTextEl = document.getElementById("download-dir-text");
   const btnOpenFolder = document.getElementById("btn-open-folder");
+  const btnOpenScheduler = document.getElementById("btn-open-scheduler");
+  const schedulerBtnLabelEl = document.getElementById("scheduler-btn-label");
+  const btnToggleNotifications = document.getElementById("btn-toggle-notifications");
   const downloadsCountEl = document.getElementById("downloads-count");
   const downloadsListEl = document.getElementById("downloads-list");
   const queueFilterButtons = document.querySelectorAll(".queue-filter");
@@ -85,10 +90,26 @@ document.addEventListener("DOMContentLoaded", () => {
   const inputQueueSearch = document.getElementById("input-queue-search");
   const btnPauseAll = document.getElementById("btn-pause-all");
   const btnResumeAll = document.getElementById("btn-resume-all");
+  const selectGlobalLimit = document.getElementById("select-global-limit");
   const selectMaxConcurrent = document.getElementById("select-max-concurrent");
   const btnClearCompleted = document.getElementById("btn-clear-completed");
   const toastContainerEl = document.getElementById("toast-container");
   let currentMaxConcurrent = 3;
+  let currentGlobalLimitBps = 0;
+  let customGlobalLimitOption = null;
+  let currentSchedule = { enabled: false, start_time: "23:00", stop_time: "07:00", in_window: null };
+  let notificationsEnabled = localStorage.getItem("aether-notifications") === "true";
+
+  // Modal Programador Horario
+  const modalScheduler = document.getElementById("modal-scheduler");
+  const btnCloseScheduler = document.getElementById("btn-close-scheduler");
+  const btnCancelScheduler = document.getElementById("btn-cancel-scheduler");
+  const formScheduler = document.getElementById("form-scheduler");
+  const checkboxSchedulerEnabled = document.getElementById("checkbox-scheduler-enabled");
+  const inputScheduleStart = document.getElementById("input-schedule-start");
+  const inputScheduleStop = document.getElementById("input-schedule-stop");
+  const schedulerStatusHintEl = document.getElementById("scheduler-status-hint");
+  const btnSaveScheduler = document.getElementById("btn-save-scheduler");
 
   // Sparkline
   const sparklineLine = document.getElementById("sparkline-line");
@@ -463,6 +484,8 @@ document.addEventListener("DOMContentLoaded", () => {
         : `${count} URLs válidas detectadas`;
   }
 
+  const GLOBAL_LIMIT_PRESET_VALUES = new Set(["0", "2097152", "5242880", "10485760", "26214400", "52428800"]);
+
   function syncMaxConcurrentSelect(value) {
     const parsed = parseInt(value, 10);
     if (!Number.isFinite(parsed) || parsed < 1 || parsed > 10) return;
@@ -470,6 +493,125 @@ document.addEventListener("DOMContentLoaded", () => {
     if (selectMaxConcurrent && document.activeElement !== selectMaxConcurrent) {
       selectMaxConcurrent.value = String(parsed);
     }
+  }
+
+  function syncGlobalLimitSelect(value) {
+    const parsed = parseInt(value, 10);
+    if (!Number.isFinite(parsed) || parsed < 0) return;
+    currentGlobalLimitBps = parsed;
+    if (!selectGlobalLimit || document.activeElement === selectGlobalLimit) return;
+    const limitStr = String(parsed);
+    if (!GLOBAL_LIMIT_PRESET_VALUES.has(limitStr)) {
+      const fmt = formatSpeed(parsed);
+      if (!customGlobalLimitOption) {
+        customGlobalLimitOption = document.createElement("option");
+        selectGlobalLimit.appendChild(customGlobalLimitOption);
+      }
+      customGlobalLimitOption.value = limitStr;
+      customGlobalLimitOption.textContent = `${fmt.val} ${fmt.unit} (Actual)`;
+    } else if (customGlobalLimitOption) {
+      removeNode(selectGlobalLimit, customGlobalLimitOption);
+      customGlobalLimitOption = null;
+    }
+    selectGlobalLimit.value = limitStr;
+  }
+
+  function syncScheduleUI(schedule) {
+    if (!schedule || typeof schedule !== "object") return;
+    currentSchedule = {
+      enabled: Boolean(schedule.enabled),
+      start_time: typeof schedule.start_time === "string" ? schedule.start_time : "23:00",
+      stop_time: typeof schedule.stop_time === "string" ? schedule.stop_time : "07:00",
+      in_window: schedule.in_window == null ? null : Boolean(schedule.in_window),
+    };
+    if (btnOpenScheduler) {
+      btnOpenScheduler.classList.toggle("is-scheduled", currentSchedule.enabled);
+    }
+    if (schedulerBtnLabelEl) {
+      schedulerBtnLabelEl.textContent = currentSchedule.enabled
+        ? `${currentSchedule.start_time}–${currentSchedule.stop_time}`
+        : "Programar";
+    }
+    if (schedulerStatusHintEl) {
+      if (currentSchedule.enabled) {
+        schedulerStatusHintEl.textContent = currentSchedule.in_window
+          ? `Horario activo ahora (${currentSchedule.start_time}–${currentSchedule.stop_time}). Las descargas están habilitadas.`
+          : `Fuera de horario (${currentSchedule.start_time}–${currentSchedule.stop_time}). La cola se reanudará automáticamente a las ${currentSchedule.start_time}.`;
+      } else {
+        schedulerStatusHintEl.textContent =
+          "Soporta ventanas nocturnas (ej. 23:00 a 07:00). Reanuda la cola al iniciar y pausa automáticamente al finalizar.";
+      }
+    }
+  }
+
+  function syncStatsUI(stats) {
+    if (!stats || typeof stats !== "object" || !sessionStatsTextEl) return;
+    const count = Math.max(0, Number(stats.completed_count) || 0);
+    const totalBytes = Math.max(0, Number(stats.total_bytes_downloaded) || 0);
+    const label = count === 1 ? "1 completada" : `${count} completadas`;
+    sessionStatsTextEl.textContent = `${label} · ${formatBytes(totalBytes)}`;
+  }
+
+  function syncNotificationsButton() {
+    if (!btnToggleNotifications) return;
+    btnToggleNotifications.classList.toggle("active", notificationsEnabled);
+    btnToggleNotifications.setAttribute("aria-pressed", notificationsEnabled ? "true" : "false");
+    const label = notificationsEnabled
+      ? "Notificaciones activadas (clic para silenciar)"
+      : "Activar notificaciones al completar";
+    btnToggleNotifications.title = label;
+    btnToggleNotifications.setAttribute("aria-label", label);
+  }
+
+  function notifyTaskTransition(task) {
+    if (!task || !task.id) return;
+    const prev = previousTaskStatus.get(task.id);
+    const next = task.status;
+    previousTaskStatus.set(task.id, next);
+    if (!notificationsEnabled) return;
+    if (!prev || prev === next) return;
+    if (!["initializing", "downloading", "queued"].includes(prev)) return;
+    if (next !== "completed" && next !== "error") return;
+
+    const name = task.filename || task.id;
+    const title = next === "completed" ? "Descarga completada" : "Error en descarga";
+    const body =
+      next === "completed"
+        ? `${name} (${formatBytes(task.total_size || task.bytes_downloaded)})`
+        : `${name}: ${task.error_message || "Ocurrió un error"}`;
+
+    showToast(`${title}: ${name}`, next === "completed" ? "success" : "error");
+    try {
+      if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+        new Notification(title, { body });
+      }
+    } catch (_) {}
+  }
+
+  syncNotificationsButton();
+
+  if (btnToggleNotifications) {
+    btnToggleNotifications.addEventListener("click", async () => {
+      if (notificationsEnabled) {
+        notificationsEnabled = false;
+        localStorage.setItem("aether-notifications", "false");
+        syncNotificationsButton();
+        showToast("Notificaciones silenciadas.", "info");
+        return;
+      }
+      if (typeof Notification !== "undefined" && Notification.permission === "default" && typeof Notification.requestPermission === "function") {
+        try {
+          const perm = await Notification.requestPermission();
+          if (perm === "denied") {
+            showToast("Permiso de notificaciones bloqueado en el navegador; se usarán avisos en pantalla.", "warning");
+          }
+        } catch (_) {}
+      }
+      notificationsEnabled = true;
+      localStorage.setItem("aether-notifications", "true");
+      syncNotificationsButton();
+      showToast("Notificaciones activadas al completar descargas.", "success");
+    });
   }
 
   // --- 3. NOTIFICACIONES TOAST ACCESIBLES ---
@@ -598,6 +740,10 @@ document.addEventListener("DOMContentLoaded", () => {
 
     if (msg.type === "init") {
       downloads = Array.isArray(msg.downloads) ? msg.downloads : [];
+      previousTaskStatus.clear();
+      downloads.forEach((task) => {
+        if (task && task.id) previousTaskStatus.set(task.id, task.status);
+      });
       if (typeof msg.download_dir === "string" && msg.download_dir) {
         defaultDownloadDir = msg.download_dir;
         if (downloadDirTextEl) {
@@ -618,10 +764,28 @@ document.addEventListener("DOMContentLoaded", () => {
       if (msg.max_concurrent != null) {
         syncMaxConcurrentSelect(msg.max_concurrent);
       }
+      if (msg.global_speed_limit_bps != null) {
+        syncGlobalLimitSelect(msg.global_speed_limit_bps);
+      }
+      if (msg.schedule) {
+        syncScheduleUI(msg.schedule);
+      }
+      if (msg.stats) {
+        syncStatsUI(msg.stats);
+      }
       renderAll();
     } else if (msg.type === "system_updated") {
       if (msg.max_concurrent != null) {
         syncMaxConcurrentSelect(msg.max_concurrent);
+      }
+      if (msg.global_speed_limit_bps != null) {
+        syncGlobalLimitSelect(msg.global_speed_limit_bps);
+      }
+      if (msg.schedule) {
+        syncScheduleUI(msg.schedule);
+      }
+      if (msg.stats) {
+        syncStatsUI(msg.stats);
       }
     } else if (msg.type === "queue_reordered") {
       if (Array.isArray(msg.downloads)) {
@@ -629,11 +793,15 @@ document.addEventListener("DOMContentLoaded", () => {
         renderAll();
       }
     } else if (msg.type === "task_added" || msg.type === "task_updated" || msg.type === "task_progress") {
+      if (msg.task) {
+        notifyTaskTransition(msg.task);
+      }
       if (upsertDownloadTask(msg.task)) {
         renderAll();
       }
     } else if (msg.type === "task_removed") {
       downloads = downloads.filter((d) => d.id !== msg.task_id);
+      previousTaskStatus.delete(msg.task_id);
       expandedTaskIds.delete(msg.task_id);
       if (pendingDeleteTaskId === msg.task_id) {
         closeDeleteModal();
@@ -1908,6 +2076,40 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
 
+  if (selectGlobalLimit) {
+    selectGlobalLimit.addEventListener("change", async () => {
+      const parsed = parseInt(selectGlobalLimit.value, 10);
+      const nextVal = Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+      try {
+        const result = await apiRequest(
+          "/api/system/config",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ global_speed_limit_bps: nextVal }),
+          },
+          "No se pudo actualizar el límite global de velocidad."
+        );
+        if (!result.ok) {
+          showToast(result.error, "error");
+          syncGlobalLimitSelect(currentGlobalLimitBps);
+        } else {
+          currentGlobalLimitBps = Number(result.data.global_speed_limit_bps) || 0;
+          const fmt = formatSpeed(currentGlobalLimitBps);
+          showToast(
+            currentGlobalLimitBps === 0
+              ? "Límite global eliminado (Ilimitado)."
+              : `Límite global fijado en ${fmt.val} ${fmt.unit}.`,
+            "success"
+          );
+        }
+      } catch (err) {
+        showToast("Error al actualizar límite global: " + err.message, "error");
+        syncGlobalLimitSelect(currentGlobalLimitBps);
+      }
+    });
+  }
+
   if (selectMaxConcurrent) {
     selectMaxConcurrent.addEventListener("change", async () => {
       const parsed = parseInt(selectMaxConcurrent.value, 10);
@@ -2249,7 +2451,8 @@ document.addEventListener("DOMContentLoaded", () => {
     if (e.defaultPrevented || focused?.isContentEditable ||
         ["INPUT", "TEXTAREA", "SELECT"].includes(focused?.tagName?.toUpperCase()) ||
         modalNewDownload?.classList.contains("open") ||
-        modalDeleteDownload?.classList.contains("open")) return;
+        modalDeleteDownload?.classList.contains("open") ||
+        modalScheduler?.classList.contains("open")) return;
 
     const rawText = e.clipboardData?.getData("text").trim();
     if (!rawText || !modalNewDownload || !inputUrl) return;
@@ -2314,9 +2517,83 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
+  // --- 12. MODAL PROGRAMADOR HORARIO (SCHEDULER) ---
+  function openSchedulerModal() {
+    lastFocusedBeforeModal = document.activeElement || null;
+    if (checkboxSchedulerEnabled) checkboxSchedulerEnabled.checked = Boolean(currentSchedule.enabled);
+    if (inputScheduleStart) inputScheduleStart.value = currentSchedule.start_time || "23:00";
+    if (inputScheduleStop) inputScheduleStop.value = currentSchedule.stop_time || "07:00";
+    modalScheduler?.classList.add("open");
+    (checkboxSchedulerEnabled || inputScheduleStart)?.focus();
+  }
+
+  function closeSchedulerModal() {
+    if (modalScheduler) {
+      modalScheduler.classList.remove("open");
+    }
+    restoreModalFocus();
+  }
+
+  if (btnOpenScheduler) btnOpenScheduler.addEventListener("click", openSchedulerModal);
+  if (btnCloseScheduler) btnCloseScheduler.addEventListener("click", closeSchedulerModal);
+  if (btnCancelScheduler) btnCancelScheduler.addEventListener("click", closeSchedulerModal);
+  if (modalScheduler) {
+    modalScheduler.addEventListener("click", (e) => {
+      if (e.target === modalScheduler) closeSchedulerModal();
+    });
+  }
+
+  if (formScheduler) {
+    formScheduler.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const enabled = Boolean(checkboxSchedulerEnabled && checkboxSchedulerEnabled.checked);
+      const startTime = (inputScheduleStart && inputScheduleStart.value) || "23:00";
+      const stopTime = (inputScheduleStop && inputScheduleStop.value) || "07:00";
+      if (btnSaveScheduler) btnSaveScheduler.disabled = true;
+      try {
+        const result = await apiRequest(
+          "/api/system/schedule",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              enabled,
+              start_time: startTime,
+              stop_time: stopTime,
+            }),
+          },
+          "No se pudo guardar el programador horario."
+        );
+        if (!result.ok) {
+          showToast(result.error, "error");
+        } else {
+          if (result.data && result.data.schedule) {
+            syncScheduleUI(result.data.schedule);
+          }
+          closeSchedulerModal();
+          showToast(
+            enabled
+              ? `Programador activo (${startTime}–${stopTime}).`
+              : "Programador desactivado.",
+            "success"
+          );
+        }
+      } catch (err) {
+        showToast("Error al guardar programador: " + err.message, "error");
+      } finally {
+        if (btnSaveScheduler) btnSaveScheduler.disabled = false;
+      }
+    });
+  }
+
   // Hotkeys: Escape para cerrar modales o limpiar búsqueda, / para buscar, Ctrl/Cmd+N nueva descarga
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
+      if (modalScheduler && modalScheduler.classList.contains("open")) {
+        e.preventDefault();
+        closeSchedulerModal();
+        return;
+      }
       if (modalDeleteDownload && modalDeleteDownload.classList.contains("open")) {
         e.preventDefault();
         closeDeleteModal();
@@ -2342,7 +2619,8 @@ document.addEventListener("DOMContentLoaded", () => {
       !e.altKey &&
       inputQueueSearch &&
       !(modalNewDownload && modalNewDownload.classList.contains("open")) &&
-      !(modalDeleteDownload && modalDeleteDownload.classList.contains("open"))
+      !(modalDeleteDownload && modalDeleteDownload.classList.contains("open")) &&
+      !(modalScheduler && modalScheduler.classList.contains("open"))
     ) {
       const focused = document.activeElement;
       const inEditable =

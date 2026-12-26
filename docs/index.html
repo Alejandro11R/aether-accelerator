@@ -7,8 +7,8 @@
   <meta name="description" content="Aether Download Accelerator es un acelerador de descargas concurrente de código abierto con segmentación dinámica, TailRacer, LinkRefresher, seguridad local endurecida y UI Static-Glass.">
   <meta name="theme-color" content="#05070e">
   <meta property="og:type" content="website">
-  <meta property="og:title" content="Aether Accelerator v1.5.0 — Descargas a máxima velocidad">
-  <meta property="og:description" content="Motor asíncrono multi-hilo con descargas por lotes (Batch), categorías automáticas, controles globales de cola, TailRacer, LinkRefresher, verificador SHA-256/MD5, extensión MV3 y diseño Static-Glass.">
+  <meta property="og:title" content="Aether Accelerator v1.6.0 — Descargas a máxima velocidad">
+  <meta property="og:description" content="Motor asíncrono multi-hilo con límite global de velocidad, programador horario (Scheduler), descargas por lotes (Batch), categorías automáticas, notificaciones, TailRacer, LinkRefresher y diseño Static-Glass.">
   <meta property="og:url" content="https://alejandro11r.github.io/aether-accelerator/">
   <meta property="og:image" content="https://alejandro11r.github.io/aether-accelerator/assets/og-image.png">
   <meta name="twitter:card" content="summary_large_image">
@@ -30,7 +30,7 @@
           <img src="./assets/aether-logo-128.png" width="32" height="32" alt="" class="brand-logo-img">
         </div>
         <span class="brand-name">AETHER</span>
-        <span class="version-pill font-mono" id="header-version">v1.5.0</span>
+        <span class="version-pill font-mono" id="header-version">v1.6.0</span>
       </a>
 
       <nav class="main-nav" aria-label="Navegación principal">
@@ -62,9 +62,9 @@
     <section class="hero">
       <div class="container hero-grid">
         <div class="hero-copy">
-          <a class="release-badge" id="hero-release-badge" href="https://github.com/Alejandro11R/aether-accelerator/releases/tag/v1.5.0" target="_blank" rel="noopener noreferrer">
+          <a class="release-badge" id="hero-release-badge" href="https://github.com/Alejandro11R/aether-accelerator/releases/tag/v1.6.0" target="_blank" rel="noopener noreferrer">
             <span class="badge-dot" aria-hidden="true"></span>
-            <span id="hero-release-text">Nuevo · Aether v1.5.0 disponible</span>
+            <span id="hero-release-text">Nuevo · Aether v1.6.0 disponible</span>
             <span aria-hidden="true">→</span>
           </a>
 
@@ -81,7 +81,7 @@
                 <polyline points="7 10 12 15 17 10"/>
                 <line x1="12" y1="15" x2="12" y2="3"/>
               </svg>
-              <span id="hero-download-label">Descargar Aether v1.5.0</span>
+              <span id="hero-download-label">Descargar Aether v1.6.0</span>
             </a>
             <a class="btn-secondary btn-lg" href="https://github.com/Alejandro11R/aether-accelerator" target="_blank" rel="noopener noreferrer">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
@@ -107,7 +107,7 @@
             </div>
             <div class="metric-chip">
               <dt>Pruebas</dt>
-              <dd class="font-mono">139 OK</dd>
+              <dd class="font-mono">143 OK</dd>
             </div>
           </dl>
         </div>
@@ -169,7 +169,7 @@
             <!-- Descarga completada con SHA-256 -->
             <div class="preview-task preview-task-done">
               <div class="preview-task-head">
-                <span class="preview-filename font-mono">aether-linux-x64-v1.5.0.tar.gz</span>
+                <span class="preview-filename font-mono">aether-linux-x64-v1.6.0.tar.gz</span>
                 <span class="status-pill badge-completed">completed</span>
               </div>
               <div class="preview-task-meta font-mono">
@@ -192,7 +192,7 @@
     <section class="section" id="caracteristicas">
       <div class="container">
         <div class="section-head">
-          <span class="eyebrow">Ingeniería v1.5.0</span>
+          <span class="eyebrow">Ingeniería v1.6.0</span>
           <h2>Diseñado para ser rápido, resiliente y seguro</h2>
           <p>Todo lo que esperas de un acelerador de escritorio moderno, sin bloatware, sin anuncios y con código 100% auditable.</p>
         </div>
@@ -261,8 +261,8 @@
                 <line x1="12" y1="22.08" x2="12" y2="12"/>
               </svg>
             </div>
-            <h3>Cola por lotes, categorías &amp; SHA-256</h3>
-            <p>Descargas por lotes (pega múltiples URLs con <code>Ctrl+V</code>), auto-organización en subcarpetas por tipo, controles globales (Pausar/Reanudar todo), búsqueda instantánea (<code>/</code>), prioridad de cola (<code>↑</code>/<code>↓</code>), respaldo <code>.bak2</code> y verificador SHA-256/MD5.</p>
+            <h3>Programador horario, límite global &amp; lotes</h3>
+            <p>Programa ventanas automáticas (incluyendo horarios nocturnos como <code>23:00–07:00</code>), define un tope global de ancho de banda compartido, pega lotes con <code>Ctrl+V</code>, auto-clasifica por tipo y recibe notificaciones al completar.</p>
           </article>
 
           <article class="feature-card glass-card">
@@ -284,7 +284,7 @@
       <div class="container">
         <div class="section-head">
           <span class="eyebrow">Binarios Oficiales</span>
-          <h2>Descarga Aether <span id="downloads-version">v1.5.0</span></h2>
+          <h2>Descarga Aether <span id="downloads-version">v1.6.0</span></h2>
           <p>Ejecutables independientes sin necesidad de instalar Python. También puedes ver todas las versiones en <a class="inline-link" href="https://github.com/Alejandro11R/aether-accelerator/releases" target="_blank" rel="noopener noreferrer">GitHub Releases</a>.</p>
         </div>
 
@@ -301,7 +301,7 @@
             <h3>Linux</h3>
             <p class="dl-arch font-mono">x86_64 · Wayland / X11</p>
             <p class="dl-desc">Optimizado para Arch, CachyOS, Ubuntu y Fedora. Listo para Hyprland, Sway, GNOME y KDE.</p>
-            <a class="btn-primary dl-btn" data-asset="linux" href="https://github.com/Alejandro11R/aether-accelerator/releases/download/v1.5.0/aether-linux-x64">
+            <a class="btn-primary dl-btn" data-asset="linux" href="https://github.com/Alejandro11R/aether-accelerator/releases/download/v1.6.0/aether-linux-x64">
               <span>Descargar Linux</span>
               <span class="dl-size font-mono" data-size="linux">23.9 MB</span>
             </a>
@@ -320,7 +320,7 @@
             <h3>Windows</h3>
             <p class="dl-arch font-mono">x64 · Windows 10 / 11</p>
             <p class="dl-desc">Ejecutable portátil con ventana en modo aplicación vía Edge, Chrome o Brave y marca <code>Zone.Identifier</code>.</p>
-            <a class="btn-primary dl-btn" data-asset="windows" href="https://github.com/Alejandro11R/aether-accelerator/releases/download/v1.5.0/aether-windows-x64.exe">
+            <a class="btn-primary dl-btn" data-asset="windows" href="https://github.com/Alejandro11R/aether-accelerator/releases/download/v1.6.0/aether-windows-x64.exe">
               <span>Descargar Windows</span>
               <span class="dl-size font-mono" data-size="windows">10.5 MB</span>
             </a>
@@ -337,7 +337,7 @@
             <h3>macOS</h3>
             <p class="dl-arch font-mono">Apple Silicon · ARM64</p>
             <p class="dl-desc">Compilado nativamente para M1 / M2 / M3 / M4 con soporte de cuarentena <code>com.apple.quarantine</code>.</p>
-            <a class="btn-primary dl-btn" data-asset="macos" href="https://github.com/Alejandro11R/aether-accelerator/releases/download/v1.5.0/aether-macos-arm64">
+            <a class="btn-primary dl-btn" data-asset="macos" href="https://github.com/Alejandro11R/aether-accelerator/releases/download/v1.6.0/aether-macos-arm64">
               <span>Descargar macOS</span>
               <span class="dl-size font-mono" data-size="macos">9.7 MB</span>
             </a>
@@ -352,7 +352,7 @@
             <h3>Extensión MV3</h3>
             <p class="dl-arch font-mono">Chrome · Brave · Chromium</p>
             <p class="dl-desc">Captura descargas del navegador, menú contextual y vídeos HTML5 enviando la sesión en memoria por loopback.</p>
-            <a class="btn-secondary dl-btn" data-asset="extension" href="https://github.com/Alejandro11R/aether-accelerator/releases/download/v1.5.0/aether-extension-v1.5.0.zip">
+            <a class="btn-secondary dl-btn" data-asset="extension" href="https://github.com/Alejandro11R/aether-accelerator/releases/download/v1.6.0/aether-extension-v1.6.0.zip">
               <span>Descargar ZIP</span>
               <span class="dl-size font-mono" data-size="extension">13.4 KB</span>
             </a>
@@ -421,7 +421,7 @@ windowrulev2 = opacity 0.88 0.88, class:^(AetherAccelerator)$</code></pre>
           <div class="tab-panel" id="panel-extension" role="tabpanel" aria-labelledby="tab-extension" hidden>
             <ol class="steps-list">
               <li>Inicia Aether en tu equipo (<code>http://127.0.0.1:8765</code>).</li>
-              <li>Descomprime <code>aether-extension-v1.5.0.zip</code> en una carpeta fija.</li>
+              <li>Descomprime <code>aether-extension-v1.6.0.zip</code> en una carpeta fija.</li>
               <li>Abre <code>brave://extensions</code> o <code>chrome://extensions</code> y activa el <strong>Modo de desarrollador</strong>.</li>
               <li>Pulsa <strong>Cargar descomprimida</strong> y selecciona la carpeta de la extensión.</li>
             </ol>

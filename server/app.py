@@ -270,6 +270,7 @@ def create_app(
             or request.path == "/api/downloads/batch"
             or request.path == "/api/system/open-folder"
             or request.path == "/api/system/config"
+            or request.path == "/api/system/schedule"
             or _LIMIT_PATH_RE.match(request.path)
             or _VERIFY_PATH_RE.match(request.path)
             or _REFRESH_PATH_RE.match(request.path)
@@ -503,17 +504,49 @@ def create_app(
         if body is None:
             return web.json_response({"error": "Payload JSON inválido"}, status=400)
         try:
-            max_concurrent = _parse_int_param(
-                body,
-                "max_concurrent",
-                manager.max_concurrent,
-                min_value=1,
-                max_value=10,
-            )
-            applied = await manager.set_max_concurrent(max_concurrent)
+            applied_concurrent = manager.max_concurrent
+            applied_global_limit = manager.global_speed_limit_bps
+            if "max_concurrent" in body:
+                max_concurrent = _parse_int_param(
+                    body,
+                    "max_concurrent",
+                    manager.max_concurrent,
+                    min_value=1,
+                    max_value=10,
+                )
+                applied_concurrent = await manager.set_max_concurrent(max_concurrent)
+            if "global_speed_limit_bps" in body:
+                global_limit = _parse_int_param(
+                    body,
+                    "global_speed_limit_bps",
+                    manager.global_speed_limit_bps,
+                    min_value=0,
+                )
+                applied_global_limit = await manager.set_global_speed_limit(global_limit)
         except (ValueError, TypeError) as e:
             return web.json_response({"error": str(e)}, status=400)
-        return web.json_response({"success": True, "max_concurrent": applied})
+        return web.json_response({
+            "success": True,
+            "max_concurrent": applied_concurrent,
+            "global_speed_limit_bps": applied_global_limit,
+        })
+
+    async def update_system_schedule(request):
+        body = await _read_json_dict(request)
+        if body is None:
+            return web.json_response({"error": "Payload JSON inválido"}, status=400)
+        raw_enabled = body.get("enabled")
+        if not isinstance(raw_enabled, bool):
+            return web.json_response({"error": "El parámetro 'enabled' debe ser booleano"}, status=400)
+        try:
+            schedule = await manager.update_schedule(
+                enabled=raw_enabled,
+                start_time=body.get("start_time"),
+                stop_time=body.get("stop_time"),
+            )
+        except (ValueError, TypeError) as e:
+            return web.json_response({"error": str(e)}, status=400)
+        return web.json_response({"success": True, "schedule": schedule})
 
     async def delete_download(request):
         task_id = request.match_info["id"]
@@ -536,6 +569,9 @@ def create_app(
             "platform": _get_platform_key(),
             "quick_folders": _get_quick_folders(manager.download_dir),
             "max_concurrent": manager.max_concurrent,
+            "global_speed_limit_bps": manager.global_speed_limit_bps,
+            "schedule": manager.get_schedule_dict(),
+            "stats": manager.get_stats(),
         })
 
     async def open_folder(request):
@@ -577,6 +613,9 @@ def create_app(
             "platform": _get_platform_key(),
             "quick_folders": _get_quick_folders(manager.download_dir),
             "max_concurrent": manager.max_concurrent,
+            "global_speed_limit_bps": manager.global_speed_limit_bps,
+            "schedule": manager.get_schedule_dict(),
+            "stats": manager.get_stats(),
         })
 
         try:
@@ -596,6 +635,9 @@ def create_app(
 
         return ws
 
+    async def on_startup(app_instance: web.Application):
+        manager.start_scheduler()
+
     async def on_shutdown(app_instance: web.Application):
         for ws in list(app_instance[WEBSOCKETS_KEY]):
             try:
@@ -606,6 +648,7 @@ def create_app(
     async def on_cleanup(app_instance: web.Application):
         await manager.shutdown()
 
+    app.on_startup.append(on_startup)
     app.on_shutdown.append(on_shutdown)
     app.on_cleanup.append(on_cleanup)
 
@@ -624,6 +667,7 @@ def create_app(
     app.router.add_delete("/api/downloads/{id}", delete_download)
     app.router.add_get("/api/system", get_system_info)
     app.router.add_post("/api/system/config", update_system_config)
+    app.router.add_post("/api/system/schedule", update_system_schedule)
     app.router.add_post("/api/system/open-folder", open_folder)
     app.router.add_get("/ws", websocket_handler)
 

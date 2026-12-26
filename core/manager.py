@@ -9,12 +9,14 @@ import hashlib
 import os
 import re
 import uuid
+from datetime import datetime
 from typing import Callable, Dict, List, Optional
 from urllib.parse import urlparse
 
 from core.categories import categorize_output_dir, classify_filename
-from core.engine import DownloadTask
+from core.engine import DownloadTask, RateLimiter
 from core.queue_store import atomic_write_json, read_json_with_backup
+from core.scheduler import ScheduleConfig, validate_hhmm
 from core.security import (
     ensure_within_directory,
     sanitize_remote_filename,
@@ -80,6 +82,9 @@ class QueueManager:
         state_file: Optional[str] = None,
         max_concurrent: int = _DEFAULT_MAX_CONCURRENT,
         persist_queue: bool = True,
+        global_speed_limit_bps: int = 0,
+        schedule_poll_seconds: float = 15.0,
+        clock: Optional[Callable[[], datetime]] = None,
     ):
         self.download_dir = download_dir
         self.tasks: Dict[str, DownloadTask] = {}
@@ -87,6 +92,15 @@ class QueueManager:
         self._active_runners: Dict[str, asyncio.Task] = {}
         self._queue_order: List[str] = []
         self.max_concurrent = max(1, min(int(max_concurrent), _MAX_ALLOWED_CONCURRENT))
+        self.global_speed_limit_bps = max(0, int(global_speed_limit_bps))
+        self.global_rate_limiter = RateLimiter(self.global_speed_limit_bps)
+        self.schedule = ScheduleConfig()
+        self._clock = clock or datetime.now
+        self._schedule_poll_seconds = max(0.05, float(schedule_poll_seconds))
+        self._scheduler_task: Optional[asyncio.Task] = None
+        self._last_schedule_window: Optional[bool] = None
+        self.stats_total_bytes: int = 0
+        self.stats_completed_count: int = 0
         self.persist_queue = bool(persist_queue)
         self.state_file = (
             state_file
@@ -167,6 +181,9 @@ class QueueManager:
         payload = {
             "version": 1,
             "max_concurrent": self.max_concurrent,
+            "global_speed_limit_bps": self.global_speed_limit_bps,
+            "schedule": self.schedule.to_dict(),
+            "stats": self.get_stats(),
             "tasks": serialized_tasks,
         }
         try:
@@ -185,6 +202,23 @@ class QueueManager:
         saved_limit = payload.get("max_concurrent")
         if isinstance(saved_limit, int) and not isinstance(saved_limit, bool):
             self.max_concurrent = max(1, min(saved_limit, _MAX_ALLOWED_CONCURRENT))
+
+        saved_global_speed = payload.get("global_speed_limit_bps")
+        if isinstance(saved_global_speed, int) and not isinstance(saved_global_speed, bool):
+            self.global_speed_limit_bps = max(0, saved_global_speed)
+            self.global_rate_limiter.set_rate(self.global_speed_limit_bps)
+
+        if "schedule" in payload:
+            self.schedule = ScheduleConfig.from_dict(payload.get("schedule"))
+
+        raw_stats = payload.get("stats")
+        if isinstance(raw_stats, dict):
+            tb = raw_stats.get("total_bytes_downloaded")
+            cc = raw_stats.get("completed_count")
+            if isinstance(tb, int) and not isinstance(tb, bool):
+                self.stats_total_bytes = max(0, tb)
+            if isinstance(cc, int) and not isinstance(cc, bool):
+                self.stats_completed_count = max(0, cc)
 
         raw_tasks = payload.get("tasks")
         if not isinstance(raw_tasks, list):
@@ -230,6 +264,7 @@ class QueueManager:
                     speed_limit_bps=speed_limit,
                     on_update=self._on_task_update,
                     auto_categorize=bool(item.get("auto_categorize", False)),
+                    global_rate_limiter=self.global_rate_limiter,
                 )
 
                 raw_filename = item.get("filename")
@@ -352,12 +387,118 @@ class QueueManager:
             for task in started_tasks:
                 await self.broadcast({"type": "task_updated", "task": self._task_dict_with_queue(task)})
 
+    def get_stats(self) -> dict:
+        return {
+            "total_bytes_downloaded": self.stats_total_bytes,
+            "completed_count": self.stats_completed_count,
+        }
+
+    def get_schedule_dict(self) -> dict:
+        data = self.schedule.to_dict()
+        data["in_window"] = (
+            self.schedule.is_active_at(self._clock()) if self.schedule.enabled else None
+        )
+        return data
+
+    def _system_update_payload(self) -> dict:
+        return {
+            "type": "system_updated",
+            "max_concurrent": self.max_concurrent,
+            "global_speed_limit_bps": self.global_speed_limit_bps,
+            "schedule": self.get_schedule_dict(),
+            "stats": self.get_stats(),
+        }
+
     async def set_max_concurrent(self, limit: int) -> int:
         self.max_concurrent = max(1, min(int(limit), _MAX_ALLOWED_CONCURRENT))
         self._save_queue()
-        await self.broadcast({"type": "system_updated", "max_concurrent": self.max_concurrent})
+        await self.broadcast(self._system_update_payload())
         await self._schedule_queue()
         return self.max_concurrent
+
+    async def set_global_speed_limit(self, limit_bps: int) -> int:
+        self.global_speed_limit_bps = max(0, int(limit_bps))
+        self.global_rate_limiter.set_rate(self.global_speed_limit_bps)
+        self._save_queue()
+        await self.broadcast(self._system_update_payload())
+        return self.global_speed_limit_bps
+
+    def start_scheduler(self) -> None:
+        """Arranca el bucle periódico del programador si está habilitado."""
+        if not self.schedule.enabled:
+            return
+        if self._scheduler_task is not None and not self._scheduler_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._scheduler_task = loop.create_task(self._scheduler_loop())
+
+    async def _stop_scheduler(self) -> None:
+        task = self._scheduler_task
+        self._scheduler_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def _scheduler_loop(self) -> None:
+        try:
+            while self.schedule.enabled:
+                await self.evaluate_schedule_once()
+                await asyncio.sleep(self._schedule_poll_seconds)
+        except asyncio.CancelledError:
+            return
+
+    async def evaluate_schedule_once(self) -> Optional[str]:
+        """Evalúa la ventana horaria actual y pausa o reanuda al cruzar el límite."""
+        if not self.schedule.enabled:
+            return None
+        in_window = self.schedule.is_active_at(self._clock())
+        if self._last_schedule_window is not None and in_window == self._last_schedule_window:
+            return None
+        self._last_schedule_window = in_window
+        if in_window:
+            await self.resume_all()
+            await self.broadcast(self._system_update_payload())
+            return "resumed"
+        await self.pause_all()
+        await self.broadcast(self._system_update_payload())
+        return "paused"
+
+    async def update_schedule(
+        self,
+        *,
+        enabled: bool,
+        start_time: Optional[str] = None,
+        stop_time: Optional[str] = None,
+    ) -> dict:
+        if not isinstance(enabled, bool):
+            raise ValueError("El parámetro 'enabled' debe ser booleano")
+        next_start = (
+            validate_hhmm(start_time, field_name="start_time")
+            if start_time is not None
+            else self.schedule.start_time
+        )
+        next_stop = (
+            validate_hhmm(stop_time, field_name="stop_time")
+            if stop_time is not None
+            else self.schedule.stop_time
+        )
+        self.schedule = ScheduleConfig(
+            enabled=enabled,
+            start_time=next_start,
+            stop_time=next_stop,
+        )
+        self._last_schedule_window = None
+        self._save_queue()
+        if enabled:
+            await self.evaluate_schedule_once()
+            self.start_scheduler()
+        else:
+            await self._stop_scheduler()
+        await self.broadcast(self._system_update_payload())
+        return self.get_schedule_dict()
 
     async def add_download(
         self,
@@ -400,6 +541,7 @@ class QueueManager:
             on_update=self._on_task_update,
             request_headers=headers,
             auto_categorize=auto_categorize,
+            global_rate_limiter=self.global_rate_limiter,
         )
         self.tasks[task_id] = task
 
@@ -480,8 +622,14 @@ class QueueManager:
 
     async def _run_task(self, task: DownloadTask):
         current = asyncio.current_task()
+        was_completed = task.status == "completed"
+        newly_completed = False
         try:
             await task.start()
+            if not was_completed and task.status == "completed":
+                newly_completed = True
+                self.stats_completed_count += 1
+                self.stats_total_bytes += max(0, int(task.total_size or task.bytes_downloaded))
         except asyncio.CancelledError:
             if task.status not in ("completed", "error"):
                 task.status = "paused"
@@ -495,6 +643,8 @@ class QueueManager:
             self._save_queue()
             if task.task_id in self.tasks:
                 await self.broadcast({"type": "task_updated", "task": self._task_dict_with_queue(task)})
+            if newly_completed:
+                await self.broadcast(self._system_update_payload())
             await self._schedule_queue()
 
     async def _stop_runner(self, task_id: str, cancel_immediately: bool = False) -> None:
@@ -725,7 +875,8 @@ class QueueManager:
         return True
 
     async def shutdown(self) -> None:
-        """Detiene todas las descargas activas de forma limpia y persiste el estado."""
+        """Detiene el programador y todas las descargas activas de forma limpia y persiste el estado."""
+        await self._stop_scheduler()
         for task_id, task in list(self.tasks.items()):
             await self._stop_task(task_id, task)
         self._save_queue()

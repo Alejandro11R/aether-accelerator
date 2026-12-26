@@ -25,6 +25,7 @@ Aether es una alternativa de código abierto a gestores de descargas. Está cons
 
 * **Segmentación Dinámica + `TailRacer`**: De 1 a 32 conexiones TCP simultáneas. Cuando un hilo termina antes, subdivide automáticamente los segmentos más lentos y, si la cola final es pequeña (`≤ 2 MB`), lanza un **`TailRacer` especulativo** para acelerar el último tramo sin riesgo de corrupción. Incluye validación estricta de rangos, comprobación de `ETag` / `Last-Modified` al reanudar y degradación automática a flujo lineal cuando el servidor no soporta `Accept-Ranges` o responde `200 OK`.
 * **`LinkRefresher` Automático y Manual**: Re-resuelve automáticamente enlaces firmados caducados (`HTTP 403`/`410`) validando tamaño, `ETag` y `Last-Modified` antes de continuar, además del botón **Actualizar enlace** en la interfaz para pegar una URL nueva sin perder progreso.
+* **Programador Horario (*Scheduler*), Límite Global y Notificaciones**: Configura ventanas automáticas diarias o nocturnas (ej. `23:00–07:00`) vía `POST /api/system/schedule` para reanudar/pausar la cola automáticamente, fija un **límite de velocidad global compartido** entre todas las descargas activas (`global_speed_limit_bps`), consulta estadísticas persistentes de transferencia y activa notificaciones nativas al completar o fallar una descarga.
 * **Descargas por Lotes (*Batch*) y Categorías Automáticas**: Agrega hasta 100 URLs de golpe desde el modo **Lote** del modal (`POST /api/downloads/batch`) o pegando varias líneas con `Ctrl+V`. Activa la opción de **auto-categorización** para organizar archivos automáticamente en `Videos`, `Audio`, `Comprimidos`, `Documentos`, `Programas` o `Imágenes` incluso cuando el nombre se resuelve desde `Content-Disposition`.
 * **Cola Persistente, Controles Globales, Búsqueda y Prioridad**: Persistencia atómica en `.aether-queue.json` con respaldo `.bak2` (sin guardar nunca cabeceras privadas como `Cookie`/`Referer`/`User-Agent`), botones globales **Pausar todo** / **Reanudar todo**, búsqueda en tiempo real en la cola (atajo `/`), reordenamiento de prioridad (`↑`/`↓`) para descargas en cola (`queued`), selector de máximo de descargas simultáneas (`1` a `10`) y detección de duplicados en 3 niveles.
 * **Escritura Concurrente Segura y Resiliencia de Disco**: Pre-asignación de espacio y escritura posicional (`os.pwrite` en POSIX, bloqueo de E/S en Windows) con rollback de offset ante errores de disco (`OSError`), detección específica de **disco lleno (`ENOSPC` / `ERROR_DISK_FULL`)** preservando `.aether.json`, persistencia atómica de estado y reintentos acotados con backoff.
@@ -98,7 +99,7 @@ windowrulev2 = opacity 0.88 0.88, class:^(AetherAccelerator)$
 
 ## Suite de Pruebas Automatizadas
 
-El proyecto cuenta con **123 pruebas en Python/Node** (unitarias, de integración, seguridad local, extensión MV3 y comportamiento DOM) y **16 pruebas en Rust** (`aether-core`), sin regresiones ni advertencias:
+El proyecto cuenta con **127 pruebas en Python/Node** (unitarias, de integración, seguridad local, extensión MV3 y comportamiento DOM) y **16 pruebas en Rust** (`aether-core`), sin regresiones ni advertencias:
 
 ```bash
 python -W default -m unittest discover -s tests -v
@@ -107,6 +108,7 @@ python -W default -m unittest discover -s tests -v
 
 Cobertura incluida:
 * `tests/test_engine.py`: segmentación dinámica, limitador de velocidad agregado, pausa/reanudación, cambio de `ETag`, degradación a flujo único, manejo de `OSError` en disco, resolvers e integración HTTP.
+* `tests/test_v16_features.py`: programador horario (ventanas diurnas/nocturnas y transiciones con reloj determinista), límite de velocidad global compartido, estadísticas persistentes, notificaciones y modal del programador en UI.
 * `tests/test_v15_features.py`: descargas por lotes (`POST /api/downloads/batch`), auto-categorización desde `Content-Disposition` remoto, controles globales (`pause-all`/`resume-all`), reordenamiento de cola (`move`), búsqueda (`/`), iconos SVG por categoría y acceso rápido a carpeta.
 * `tests/test_v14_features.py`: `OriginMarker`, `queue_store` atómico con recuperación `.bak2`, categorías automáticas, `ENOSPC`, `TailRacer`, `LinkRefresher` (auto y manual), persistencia de cola sin fuga de cabeceras, concurrencia, duplicados, `/verify`, `/refresh-link` y controles UI v1.4.0.
 * `tests/test_resolvers.py`: resolvers estáticos para Google Drive, Dropbox, GitHub, OneDrive/SharePoint, MediaFire, HuggingFace, Pixeldrain y SourceForge.
@@ -131,6 +133,7 @@ aether-accelerator/
 │   ├── manager.py                  # Cola persistente, concurrencia, duplicados y checksum SHA-256/MD5
 │   ├── origin_marker.py            # Marca de origen de internet (Zone.Identifier / quarantine / xattr)
 │   ├── queue_store.py              # Persistencia JSON atómica con fsync y respaldo .bak2
+│   ├── scheduler.py                # Ventanas horarias diarias/nocturnas del programador
 │   ├── resolvers/                  # Resolvers estáticos (Google Drive, Dropbox, GitHub, etc.)
 │   ├── security.py                 # Sanitización de nombres, cabeceras, rutas y anti-escape
 │   └── segment.py                  # Modelo de segmento, rangos de bytes y velocidad en ventana
@@ -150,7 +153,8 @@ aether-accelerator/
 │   ├── test_server.py              # Pruebas del servidor HTTP/WS, CSRF, host check y sistema
 │   ├── test_ui_security.py         # Pruebas de seguridad DOM y comportamiento de ui/app.js
 │   ├── test_v14_features.py        # Pruebas v1.4.0 (TailRacer, LinkRefresher, cola, SHA-256, etc.)
-│   └── test_v15_features.py        # Pruebas v1.5.0 (Batch, categorías remotas, controles globales, UI)
+│   ├── test_v15_features.py        # Pruebas v1.5.0 (Batch, categorías remotas, controles globales, UI)
+│   └── test_v16_features.py        # Pruebas v1.6.0 (Scheduler, límite global, estadísticas, notificaciones)
 ├── aether-core/                    # CLI independiente en Rust (16 pruebas y 0 warnings de clippy)
 ├── aether                          # Lanzador directo en Unix
 ├── aether.spec                     # Configuración de PyInstaller

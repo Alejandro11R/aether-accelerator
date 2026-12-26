@@ -136,6 +136,7 @@ class DownloadTask:
         refresh_min_interval: float = 15.0,
         mark_origin: bool = True,
         auto_categorize: bool = False,
+        global_rate_limiter: Optional[RateLimiter] = None,
     ):
         self.task_id = task_id
         self.url = url
@@ -164,6 +165,7 @@ class DownloadTask:
         self.connections = max(1, min(connections, 32))
         self.speed_limit_bps = speed_limit_bps
         self.rate_limiter = RateLimiter(speed_limit_bps)
+        self.global_rate_limiter = global_rate_limiter
         self.on_update = on_update
         self.retry_base_delay = max(0.0, float(retry_base_delay))
 
@@ -199,6 +201,12 @@ class DownloadTask:
         self._io_lock = asyncio.Lock()
         self._stop_event = asyncio.Event()
         self._file_handle = None
+
+    async def _consume_bandwidth(self, amount: int) -> None:
+        """Aplica el limitador por tarea y el limitador global compartido."""
+        await self.rate_limiter.consume(amount)
+        if self.global_rate_limiter is not None:
+            await self.global_rate_limiter.consume(amount)
 
     @property
     def progress_percentage(self) -> float:
@@ -973,7 +981,7 @@ class DownloadTask:
                 async with self._lock:
                     self._advance_linear_segment(segment, chunk_len, expected_size)
                 offset += chunk_len
-                await self.rate_limiter.consume(chunk_len)
+                await self._consume_bandwidth(chunk_len)
         except asyncio.CancelledError:
             async with self._lock:
                 self._mark_segment_paused(segment, unknown_size=(expected_size == 0), downloaded=offset)
@@ -1083,7 +1091,7 @@ class DownloadTask:
                                 self._set_error_state(segment, self._format_disk_error(e))
                             return
 
-                        await self.rate_limiter.consume(chunk_len)
+                        await self._consume_bandwidth(chunk_len)
 
                         if seg_done:
                             break
@@ -1219,7 +1227,7 @@ class DownloadTask:
                     self._set_error_state(segment, self._format_disk_error(e))
                 return
 
-            await self.rate_limiter.consume(chunk_len)
+            await self._consume_bandwidth(chunk_len)
         except (asyncio.CancelledError, Exception):
             return
         finally:
@@ -1339,7 +1347,7 @@ class DownloadTask:
                                     self._set_error_state(seg, self._format_disk_error(e))
                                     return
                                 self._advance_linear_segment(seg, chunk_len, self.total_size)
-                                await self.rate_limiter.consume(chunk_len)
+                                await self._consume_bandwidth(chunk_len)
                         finally:
                             if self._file_handle:
                                 try:

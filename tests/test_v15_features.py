@@ -80,7 +80,10 @@ class TestRemoteAutoCategorization(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(task.status, "completed")
                 self.assertEqual(task.filename, "concert-4k.mp4")
                 self.assertEqual(task.category, "Videos")
-                self.assertEqual(task.output_dir, os.path.join(tmp, "Videos"))
+                self.assertEqual(
+                    os.path.realpath(task.output_dir),
+                    os.path.realpath(os.path.join(tmp, "Videos")),
+                )
                 self.assertTrue(os.path.isfile(os.path.join(tmp, "Videos", "concert-4k.mp4")))
                 with open(task.output_path, "rb") as fh:
                     self.assertEqual(hashlib.sha256(fh.read()).hexdigest(), expected_sha)
@@ -100,7 +103,10 @@ class TestRemoteAutoCategorization(unittest.IsolatedAsyncioTestCase):
                 await task_unknown.start()
                 self.assertEqual(task_unknown.status, "completed")
                 self.assertIsNone(task_unknown.category)
-                self.assertEqual(task_unknown.output_dir, tmp)
+                self.assertEqual(
+                    os.path.realpath(task_unknown.output_dir),
+                    os.path.realpath(tmp),
+                )
                 self.assertTrue(os.path.isfile(os.path.join(tmp, "blob.customext")))
         finally:
             await server.close()
